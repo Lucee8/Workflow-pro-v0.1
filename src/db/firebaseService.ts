@@ -24,6 +24,41 @@ import { db, auth, handleFirestoreError, OperationType } from './firebase';
 import { AppState } from './store';
 import { User, Customer, Order, StatusLog, Material, Payment, CRMCustomer, CRMQuotation, CRMFollowUp, CRMPayment, CRMNote, CRMAttachment, CRMTimelineEvent, AuditLog, normalizeStage, CNCJob, CNCTool, CNCProgramFile } from '../types';
 import { sha256Hex, isOperatorRole } from '../components/cncHelpers';
+import { canMoveModuleRecordToTrash } from '../permissions';
+import {
+  moveToTrash,
+  restoreFromTrash,
+  fetchRecentlyDeletedPage,
+  fetchTrashItemDetails,
+  checkTrashRestoreDependencies,
+  inspectArchivalDependencies,
+  verifyNoStoragePathReferences,
+} from './trashService';
+import {
+  attachRuleBoundActivityToBatch,
+  buildRuleBoundActivityWrite,
+  commitMutationWithActivity,
+  recordClientTelemetryActivity,
+  fetchActivityTimelinePage,
+  generateSafeFirestoreId as generateTrashSafeId,
+  resolveActivityActor,
+  RuleBoundActivityAction,
+} from './activityService';
+
+export {
+  moveToTrash,
+  restoreFromTrash,
+  fetchRecentlyDeletedPage,
+  fetchTrashItemDetails,
+  checkTrashRestoreDependencies,
+  inspectArchivalDependencies,
+  verifyNoStoragePathReferences,
+  attachRuleBoundActivityToBatch,
+  buildRuleBoundActivityWrite,
+  commitMutationWithActivity,
+  recordClientTelemetryActivity,
+  fetchActivityTimelinePage,
+};
 
 // Connect with proper authentication securely or proceed with existing auth session
 export async function authenticateFirebase(): Promise<boolean> {
@@ -448,9 +483,68 @@ export async function updateUserLoginMetadataInFirebase(
   }
 }
 
-export async function saveCustomerToFirebase(customer: Customer): Promise<void> {
+export async function saveUserWithActivityToFirebase(
+  user: User,
+  actor: User,
+  isNew: boolean
+): Promise<void> {
+  const path = `users/${user.id}`;
+  const cleanUser = cleanUndefined(sanitizeUserForFirestore(user));
+  if (!auth.currentUser) {
+    await saveUserToFirebase(user);
+    return;
+  }
+  try {
+    await commitMutationWithActivity(
+      (batch) => {
+        batch.set(doc(db, 'users', user.id), cleanUser, { merge: true });
+      },
+      {
+        actor,
+        module: 'users',
+        action: isNew ? 'CREATE' : 'UPDATE',
+        entityType: 'user',
+        entityId: user.id,
+        entityLabel: user.name || user.email,
+        summary: `${isNew ? 'Created' : 'Updated'} staff user ${user.name} (${user.role})`,
+        proof: {
+          collection: 'users',
+          documentId: user.id,
+        },
+        metadata: {
+          role: user.role,
+          status: cleanUser.status,
+        },
+      }
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
+  }
+}
+
+export async function saveCustomerToFirebase(customer: Customer, actor?: User | null): Promise<void> {
   const path = `customers/${customer.id}`;
   try {
+    if (actor && auth.currentUser) {
+      const existingSnap = await getDoc(doc(db, 'customers', customer.id));
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'customers', customer.id), cleanUndefined(customer));
+        },
+        {
+          actor,
+          module: 'customers',
+          action: existingSnap.exists() ? 'UPDATE' : 'CREATE',
+          entityType: 'customer',
+          entityId: customer.id,
+          entityLabel: customer.name || customer.id,
+          summary: `${existingSnap.exists() ? 'Updated' : 'Created'} customer ${customer.name}`,
+          proof: { collection: 'customers', documentId: customer.id },
+        }
+      );
+      return;
+    }
     await setDoc(doc(db, 'customers', customer.id), cleanUndefined(customer));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -458,12 +552,23 @@ export async function saveCustomerToFirebase(customer: Customer): Promise<void> 
   }
 }
 
-export async function deleteCustomerFromFirebase(customerId: string): Promise<void> {
+export async function deleteCustomerFromFirebase(customerId: string, actor?: User | null, batchId?: string): Promise<void> {
   const path = `customers/${customerId}`;
   try {
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'customers',
+        entityType: 'customer',
+        originalId: customerId,
+        ...(batchId ? { batchId } : {}),
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'customers', customerId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+    throw error;
   }
 }
 
@@ -524,23 +629,83 @@ export async function fetchPaymentsFromFirestore(): Promise<Payment[]> {
   }
 }
 
-export async function saveOrderToFirebase(order: Order): Promise<void> {
+export async function saveOrderToFirebase(
+  order: Order,
+  options?: { actor?: User | null; statusLog?: StatusLog; actionHint?: RuleBoundActivityAction; isNew?: boolean }
+): Promise<void> {
   const path = `orders/${order.id}`;
   const norm = normalizeStage(order.current_status || (order as any).stage || 'Pending');
-  const payload = {
+  const payload = cleanUndefined({
     ...order,
     current_status: norm,
     stage: norm,
-  };
+  });
   try {
-    await setDoc(doc(db, 'orders', order.id), cleanUndefined(payload));
+    if (options?.actor && auth.currentUser) {
+      let action: RuleBoundActivityAction = options.actionHint || (options.isNew ? 'CREATE' : 'UPDATE');
+      let summary = `${action === 'CREATE' ? 'Created' : 'Updated'} order ${order.article_no || order.id}`;
+
+      if (!options.isNew && !options.actionHint) {
+        const existingSnap = await getDoc(doc(db, 'orders', order.id));
+        if (!existingSnap.exists()) {
+          action = 'CREATE';
+          summary = `Created order ${order.article_no || order.id}`;
+        } else {
+          const prev = existingSnap.data();
+          const prevStage = normalizeStage(prev.current_status || prev.stage || prev.current_stage);
+          if (prevStage !== norm) {
+            action = 'STAGE_CHANGE';
+            summary = `Moved order ${order.article_no || order.id} from ${prevStage} to ${norm}`;
+          } else if ((prev.wood_schedule_status || '') !== (order.wood_schedule_status || '')) {
+            action = 'STATUS_CHANGE';
+            summary = `Updated wood schedule status for ${order.article_no || order.id} to ${order.wood_schedule_status || 'Pending'}`;
+          } else if (
+            (prev.carpenter_id || '') !== (order.carpenter_id || '') ||
+            (prev.polish_person_id || '') !== (order.polish_person_id || '')
+          ) {
+            action = 'ASSIGN';
+            summary = `Updated artisan assignment for order ${order.article_no || order.id}`;
+          }
+        }
+      }
+
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'orders', order.id), payload);
+          if (options.statusLog) {
+            batch.set(doc(db, 'statusLogs', options.statusLog.id), cleanUndefined(options.statusLog));
+          }
+        },
+        {
+          actor: options.actor,
+          module: 'orders',
+          action,
+          entityType: 'order',
+          entityId: order.id,
+          entityLabel: order.article_no ? `Order ${order.article_no}` : order.id,
+          summary,
+          proof: {
+            collection: 'orders',
+            documentId: order.id,
+          },
+          metadata: {
+            stage: norm,
+            ...(order.carpenter_id ? { carpenter_id: order.carpenter_id } : {}),
+            ...(order.polish_person_id ? { polish_person_id: order.polish_person_id } : {}),
+          },
+        }
+      );
+      return;
+    }
+
+    await setDoc(doc(db, 'orders', order.id), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
   }
 }
 
-export async function deleteOrderFromFirebase(orderId: string): Promise<void> {
+export async function deleteOrderFromFirebase(orderId: string, actor?: User | null): Promise<void> {
   if (!orderId || !orderId.trim()) {
     throw new Error('Invalid order ID provided for deletion');
   }
@@ -549,10 +714,19 @@ export async function deleteOrderFromFirebase(orderId: string): Promise<void> {
   const path = `orders/${trimmedId}`;
 
   try {
-    // 1. Direct document deletion using doc ID
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'orders',
+        entityType: 'order',
+        originalId: trimmedId,
+      });
+      return;
+    }
+
+    // Fallback legacy path when no actor context provided
     await deleteDoc(doc(db, 'orders', trimmedId));
 
-    // 2. Cascade cleanup of related status logs via targeted query (reads only this order's logs!)
     try {
       const logsQuery = query(collection(db, 'statusLogs'), where('order_id', '==', trimmedId));
       const logsSnap = await getDocs(logsQuery);
@@ -565,7 +739,6 @@ export async function deleteOrderFromFirebase(orderId: string): Promise<void> {
       console.warn(`Targeted cascading statusLogs deletion notice for ${trimmedId}:`, logErr);
     }
 
-    // 3. Cascade cleanup of related payments via targeted query (reads only this order's payments!)
     try {
       const payQuery = query(collection(db, 'payments'), where('order_id', '==', trimmedId));
       const paySnap = await getDocs(payQuery);
@@ -601,18 +774,64 @@ export async function deleteStatusLogFromFirebase(logId: string): Promise<void> 
   }
 }
 
-export async function saveMaterialToFirebase(material: Material): Promise<void> {
+export async function saveMaterialToFirebase(material: Material, actor?: User | null): Promise<void> {
   const path = `materials/${material.id}`;
   try {
+    if (actor && auth.currentUser) {
+      const existingSnap = await getDoc(doc(db, 'materials', material.id));
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'materials', material.id), cleanUndefined(material));
+        },
+        {
+          actor,
+          module: 'mrp',
+          action: existingSnap.exists() ? 'UPDATE' : 'CREATE',
+          entityType: 'material',
+          entityId: material.id,
+          entityLabel: (material as unknown as { name?: string }).name || material.id,
+          summary: `${existingSnap.exists() ? 'Updated' : 'Created'} material ${material.id}`,
+          proof: { collection: 'materials', documentId: material.id },
+        }
+      );
+      return;
+    }
     await setDoc(doc(db, 'materials', material.id), cleanUndefined(material));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-export async function savePaymentToFirebase(payment: Payment): Promise<void> {
+export async function savePaymentToFirebase(payment: Payment, actor?: User | null): Promise<void> {
   const path = `payments/${payment.id}`;
   try {
+    if (actor && auth.currentUser) {
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'payments', payment.id), cleanUndefined(payment));
+        },
+        {
+          actor,
+          module: 'orders',
+          action: 'PAYMENT',
+          entityType: 'payment',
+          entityId: payment.id,
+          entityLabel: `Payment ${payment.id} (Order ${payment.order_id})`,
+          summary: `Recorded payment ₹${payment.advance_paid} / ₹${payment.total_amount} for order ${payment.order_id}`,
+          proof: {
+            collection: 'payments',
+            documentId: payment.id,
+          },
+          metadata: {
+            order_id: payment.order_id,
+            advance_paid: payment.advance_paid,
+            total_amount: payment.total_amount,
+            balance_due: payment.balance_due,
+          },
+        }
+      );
+      return;
+    }
     await setDoc(doc(db, 'payments', payment.id), cleanUndefined(payment));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -628,12 +847,22 @@ export async function deletePaymentFromFirebase(paymentId: string): Promise<void
   }
 }
 
-export async function deleteUserFromFirebase(userId: string): Promise<void> {
+export async function deleteUserFromFirebase(userId: string, actor?: User | null): Promise<void> {
   const path = `users/${userId}`;
   try {
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'users',
+        entityType: 'user',
+        originalId: userId,
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'users', userId));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
@@ -656,9 +885,28 @@ export async function fetchCRMCustomersFromFirestore(): Promise<CRMCustomer[]> {
   }
 }
 
-export async function saveCRMCustomerToFirebase(cust: CRMCustomer): Promise<void> {
+export async function saveCRMCustomerToFirebase(cust: CRMCustomer, actor?: User | null): Promise<void> {
   const path = `crmCustomers/${cust.id}`;
   try {
+    if (actor && auth.currentUser) {
+      const existingSnap = await getDoc(doc(db, 'crmCustomers', cust.id));
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'crmCustomers', cust.id), cleanUndefined(cust));
+        },
+        {
+          actor,
+          module: 'crm',
+          action: existingSnap.exists() ? 'UPDATE' : 'CREATE',
+          entityType: 'crm_customer',
+          entityId: cust.id,
+          entityLabel: cust.name || cust.id,
+          summary: `${existingSnap.exists() ? 'Updated' : 'Created'} CRM customer ${cust.name}`,
+          proof: { collection: 'crmCustomers', documentId: cust.id },
+        }
+      );
+      return;
+    }
     await setDoc(doc(db, 'crmCustomers', cust.id), cleanUndefined(cust));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -666,18 +914,94 @@ export async function saveCRMCustomerToFirebase(cust: CRMCustomer): Promise<void
   }
 }
 
-export async function deleteCRMCustomerFromFirebase(id: string): Promise<void> {
+export async function deleteCRMCustomerFromFirebase(id: string, actor?: User | null, batchId?: string): Promise<void> {
   if (!id || !id.trim()) return;
   const trimmedId = id.trim();
   const path = `crmCustomers/${trimmedId}`;
   try {
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'crm',
+        entityType: 'crm_customer',
+        originalId: trimmedId,
+        ...(batchId ? { batchId } : {}),
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'crmCustomers', trimmedId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+    throw error;
   }
 }
 
-export async function saveCRMQuotationToFirebase(quote: CRMQuotation): Promise<void> {
+/**
+ * Archives paired customer records (`customers` and `crmCustomers`) sharing a correlation `batchId`
+ * so both directories are safely restored together without broken cross-references.
+ */
+export async function archiveCustomerPairToTrash(
+  customerId: string,
+  actor: User
+): Promise<void> {
+  const trimmedId = (customerId || '').trim();
+  if (!trimmedId) return;
+
+  const resolvedActor = resolveActivityActor(actor);
+  if (
+    !canMoveModuleRecordToTrash(actor, 'crm', 'crm_customer') ||
+    !canMoveModuleRecordToTrash(actor, 'customers', 'customer')
+  ) {
+    throw new Error(
+      `Permission Denied: Role '${resolvedActor.role}' is not authorized to archive customer profiles to Trash.`
+    );
+  }
+
+  const sharedBatchId = generateTrashSafeId('batch_cust');
+
+  try {
+    const [crmSnap, custSnap] = await Promise.all([
+      getDoc(doc(db, 'crmCustomers', trimmedId)),
+      getDoc(doc(db, 'customers', trimmedId)),
+    ]);
+
+    if (crmSnap.exists()) {
+      await inspectArchivalDependencies({
+        module: 'crm',
+        entityType: 'crm_customer',
+        originalId: trimmedId,
+      });
+    }
+
+    let primaryTrashId: string | undefined;
+    if (crmSnap.exists()) {
+      const res = await moveToTrash({
+        actor,
+        module: 'crm',
+        entityType: 'crm_customer',
+        originalId: trimmedId,
+        batchId: sharedBatchId,
+      });
+      primaryTrashId = res.trashId;
+    }
+
+    if (custSnap.exists()) {
+      await moveToTrash({
+        actor,
+        module: 'customers',
+        entityType: 'customer',
+        originalId: trimmedId,
+        batchId: sharedBatchId,
+        ...(primaryTrashId ? { parentTrashId: primaryTrashId, skipRelatedCascade: true } : {}),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `crmCustomers/${trimmedId}`);
+    throw error;
+  }
+}
+
+export async function saveCRMQuotationToFirebase(quote: CRMQuotation, actor?: User | null): Promise<void> {
   const path = `crmQuotations/${quote.id}`;
   try {
     const sanitizedQuote: CRMQuotation = {
@@ -694,18 +1018,58 @@ export async function saveCRMQuotationToFirebase(quote: CRMQuotation): Promise<v
           : []
       })) : []
     };
-    await setDoc(doc(db, 'crmQuotations', quote.id), cleanUndefined(sanitizedQuote));
+    const cleanQuote = cleanUndefined(sanitizedQuote);
+    if (actor && auth.currentUser) {
+      const existingSnap = await getDoc(doc(db, 'crmQuotations', quote.id));
+      const isNew = !existingSnap.exists();
+      const prevStatus = existingSnap.exists() ? existingSnap.data().status : undefined;
+      const action: RuleBoundActivityAction = isNew
+        ? 'CREATE'
+        : prevStatus !== cleanQuote.status
+          ? 'STATUS_CHANGE'
+          : 'UPDATE';
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'crmQuotations', quote.id), cleanQuote);
+        },
+        {
+          actor,
+          module: 'crm',
+          action,
+          entityType: 'crm_quotation',
+          entityId: quote.id,
+          entityLabel: `Quotation ${quote.id} (${quote.customer_name || 'Customer'})`,
+          summary: `${isNew ? 'Created' : action === 'STATUS_CHANGE' ? `Changed status (${prevStatus} → ${cleanQuote.status}) on` : 'Updated'} quotation ${quote.id}`,
+          proof: { collection: 'crmQuotations', documentId: quote.id },
+          metadata: {
+            status: cleanQuote.status,
+            totalAmount: Number(cleanQuote.totalAmount || 0),
+          },
+        }
+      );
+      return;
+    }
+    await setDoc(doc(db, 'crmQuotations', quote.id), cleanQuote);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
   }
 }
 
-export async function deleteCRMQuotationFromFirebase(id: string): Promise<void> {
+export async function deleteCRMQuotationFromFirebase(id: string, actor?: User | null): Promise<void> {
   if (!id || !id.trim()) return;
   const trimmedId = id.trim();
   const path = `crmQuotations/${trimmedId}`;
   try {
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'crm',
+        entityType: 'crm_quotation',
+        originalId: trimmedId,
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'crmQuotations', trimmedId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -713,75 +1077,212 @@ export async function deleteCRMQuotationFromFirebase(id: string): Promise<void> 
   }
 }
 
-export async function saveCRMFollowUpToFirebase(item: CRMFollowUp): Promise<void> {
+export async function saveCRMFollowUpToFirebase(item: CRMFollowUp, actor?: User | null): Promise<void> {
   const path = `crmFollowUps/${item.id}`;
   try {
+    if (actor && auth.currentUser) {
+      const existingSnap = await getDoc(doc(db, 'crmFollowUps', item.id));
+      const isNew = !existingSnap.exists();
+      const prevStatus = existingSnap.exists() ? String(existingSnap.data().status || '') : '';
+      const nextStatus = String(item.status || '');
+      const action: RuleBoundActivityAction = isNew
+        ? 'CREATE'
+        : prevStatus !== nextStatus
+          ? 'STATUS_CHANGE'
+          : 'UPDATE';
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'crmFollowUps', item.id), cleanUndefined(item));
+        },
+        {
+          actor,
+          module: 'crm',
+          action,
+          entityType: 'crm_followup',
+          entityId: item.id,
+          entityLabel: item.reminder || `Follow-up ${item.id}`,
+          summary: `${isNew ? 'Scheduled' : action === 'STATUS_CHANGE' ? `Marked (${prevStatus} → ${nextStatus})` : 'Updated'} CRM follow-up for customer ${item.customer_id}`,
+          proof: { collection: 'crmFollowUps', documentId: item.id },
+          metadata: {
+            customer_id: item.customer_id,
+            status: nextStatus || 'Pending',
+          },
+        }
+      );
+      return;
+    }
     await setDoc(doc(db, 'crmFollowUps', item.id), cleanUndefined(item));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-export async function deleteCRMFollowUpFromFirebase(id: string): Promise<void> {
+export async function deleteCRMFollowUpFromFirebase(id: string, actor?: User | null): Promise<void> {
   const path = `crmFollowUps/${id}`;
   try {
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'crm',
+        entityType: 'crm_followup',
+        originalId: id,
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'crmFollowUps', id));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
-export async function saveCRMPaymentToFirebase(item: CRMPayment): Promise<void> {
+export async function saveCRMPaymentToFirebase(item: CRMPayment, actor?: User | null): Promise<void> {
   const path = `crmPayments/${item.id}`;
   try {
+    if (actor && auth.currentUser) {
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'crmPayments', item.id), cleanUndefined(item));
+        },
+        {
+          actor,
+          module: 'crm',
+          action: 'PAYMENT',
+          entityType: 'crm_payment',
+          entityId: item.id,
+          entityLabel: `CRM Payment ${item.id}`,
+          summary: `Recorded CRM payment ₹${item.advance_paid} (${item.payment_method}) for customer ${item.customer_id}`,
+          proof: { collection: 'crmPayments', documentId: item.id },
+          metadata: {
+            customer_id: item.customer_id,
+            advance_paid: item.advance_paid,
+            total_amount: item.total_amount,
+          },
+        }
+      );
+      return;
+    }
     await setDoc(doc(db, 'crmPayments', item.id), cleanUndefined(item));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-export async function deleteCRMPaymentFromFirebase(id: string): Promise<void> {
+export async function deleteCRMPaymentFromFirebase(id: string, actor?: User | null): Promise<void> {
   const path = `crmPayments/${id}`;
   try {
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'crm',
+        entityType: 'crm_payment',
+        originalId: id,
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'crmPayments', id));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
-export async function saveCRMNoteToFirebase(item: CRMNote): Promise<void> {
+export async function saveCRMNoteToFirebase(item: CRMNote, actor?: User | null): Promise<void> {
   const path = `crmNotes/${item.id}`;
   try {
+    if (actor && auth.currentUser) {
+      const existingSnap = await getDoc(doc(db, 'crmNotes', item.id));
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'crmNotes', item.id), cleanUndefined(item));
+        },
+        {
+          actor,
+          module: 'crm',
+          action: existingSnap.exists() ? 'UPDATE' : 'CREATE',
+          entityType: 'crm_note',
+          entityId: item.id,
+          entityLabel: `CRM Note (${item.author || item.id})`,
+          summary: `${existingSnap.exists() ? 'Updated' : 'Added'} CRM note for customer ${item.customer_id}`,
+          proof: { collection: 'crmNotes', documentId: item.id },
+          metadata: { customer_id: item.customer_id },
+        }
+      );
+      return;
+    }
     await setDoc(doc(db, 'crmNotes', item.id), cleanUndefined(item));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-export async function deleteCRMNoteFromFirebase(id: string): Promise<void> {
+export async function deleteCRMNoteFromFirebase(id: string, actor?: User | null): Promise<void> {
   const path = `crmNotes/${id}`;
   try {
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'crm',
+        entityType: 'crm_note',
+        originalId: id,
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'crmNotes', id));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
-export async function saveCRMAttachmentToFirebase(item: CRMAttachment): Promise<void> {
+export async function saveCRMAttachmentToFirebase(item: CRMAttachment, actor?: User | null): Promise<void> {
   const path = `crmAttachments/${item.id}`;
   try {
+    if (actor && auth.currentUser) {
+      const existingSnap = await getDoc(doc(db, 'crmAttachments', item.id));
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'crmAttachments', item.id), cleanUndefined(item));
+        },
+        {
+          actor,
+          module: 'crm',
+          action: existingSnap.exists() ? 'UPDATE' : 'CREATE',
+          entityType: 'crm_attachment',
+          entityId: item.id,
+          entityLabel: item.fileName || `Attachment ${item.id}`,
+          summary: `${existingSnap.exists() ? 'Updated' : 'Attached'} CRM file ${item.fileName || item.id} for customer ${item.customer_id}`,
+          proof: { collection: 'crmAttachments', documentId: item.id },
+          metadata: {
+            customer_id: item.customer_id,
+            fileCategory: item.fileCategory || 'General',
+          },
+        }
+      );
+      return;
+    }
     await setDoc(doc(db, 'crmAttachments', item.id), cleanUndefined(item));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-export async function deleteCRMAttachmentFromFirebase(id: string): Promise<void> {
+export async function deleteCRMAttachmentFromFirebase(id: string, actor?: User | null): Promise<void> {
   const path = `crmAttachments/${id}`;
   try {
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'crm',
+        entityType: 'crm_attachment',
+        originalId: id,
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'crmAttachments', id));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
@@ -906,39 +1407,109 @@ export async function syncResequencedCRMCustomersToFirestore(
   }
 }
 
-export async function saveCNCJobToFirebase(job: CNCJob): Promise<void> {
+export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Promise<void> {
   const path = `cncJobs/${job.id}`;
   try {
+    if (actor && auth.currentUser) {
+      const existingSnap = await getDoc(doc(db, 'cncJobs', job.id));
+      const isNew = !existingSnap.exists();
+      const prevStatus = existingSnap.exists() ? existingSnap.data().status : undefined;
+      const action: RuleBoundActivityAction = isNew
+        ? 'CREATE'
+        : prevStatus !== job.status
+          ? 'STATUS_CHANGE'
+          : 'UPDATE';
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'cncJobs', job.id), cleanUndefined(job));
+        },
+        {
+          actor,
+          module: 'cnc_workshop',
+          action,
+          entityType: 'cnc_job',
+          entityId: job.id,
+          entityLabel: job.article_no || job.job_number || job.id,
+          summary: `${isNew ? 'Recorded' : action === 'STATUS_CHANGE' ? `Changed status (${prevStatus} → ${job.status}) on` : 'Updated'} CNC job ${job.job_number || job.id}`,
+          proof: { collection: 'cncJobs', documentId: job.id },
+          metadata: {
+            status: job.status,
+            machine_name: job.machine_name,
+          },
+        }
+      );
+      return;
+    }
     await setDoc(doc(db, 'cncJobs', job.id), cleanUndefined(job));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
-export async function deleteCNCJobFromFirebase(jobId: string): Promise<void> {
+export async function deleteCNCJobFromFirebase(jobId: string, actor?: User | null): Promise<void> {
   const path = `cncJobs/${jobId}`;
   try {
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'cnc_workshop',
+        entityType: 'cnc_job',
+        originalId: jobId,
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'cncJobs', jobId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+    throw error;
   }
 }
 
-export async function saveCNCToolToFirebase(tool: CNCTool): Promise<void> {
+export async function saveCNCToolToFirebase(tool: CNCTool, actor?: User | null): Promise<void> {
   const path = `cncTools/${tool.id}`;
   try {
+    if (actor && auth.currentUser) {
+      const existingSnap = await getDoc(doc(db, 'cncTools', tool.id));
+      await commitMutationWithActivity(
+        (batch) => {
+          batch.set(doc(db, 'cncTools', tool.id), cleanUndefined(tool));
+        },
+        {
+          actor,
+          module: 'cnc_workshop',
+          action: existingSnap.exists() ? 'UPDATE' : 'CREATE',
+          entityType: 'cnc_tool',
+          entityId: tool.id,
+          entityLabel: `${tool.name} (${tool.tool_code})`,
+          summary: `${existingSnap.exists() ? 'Updated' : 'Cataloged'} CNC tool ${tool.name}`,
+          proof: { collection: 'cncTools', documentId: tool.id },
+        }
+      );
+      return;
+    }
     await setDoc(doc(db, 'cncTools', tool.id), cleanUndefined(tool));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-export async function deleteCNCToolFromFirebase(toolId: string): Promise<void> {
+export async function deleteCNCToolFromFirebase(toolId: string, actor?: User | null): Promise<void> {
   const path = `cncTools/${toolId}`;
   try {
+    if (actor && auth.currentUser) {
+      await moveToTrash({
+        actor,
+        module: 'cnc_workshop',
+        entityType: 'cnc_tool',
+        originalId: toolId,
+      });
+      return;
+    }
     await deleteDoc(doc(db, 'cncTools', toolId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+    throw error;
   }
 }
 

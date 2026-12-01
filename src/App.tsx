@@ -50,6 +50,9 @@ import {
   syncUserAuthMapToFirebase,
   syncOperatorInviteToFirebase,
   deleteOperatorInviteFromFirebase,
+  saveUserWithActivityToFirebase,
+  archiveCustomerPairToTrash,
+  recordClientTelemetryActivity,
 } from './db/firebaseService';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { auth } from './db/firebase';
@@ -79,7 +82,7 @@ import { Cloud, CloudUpload } from 'lucide-react';
 import CarpenterReportsTab from './components/CarpenterReportsTab';
 import WoodManagementTab from './components/WoodManagementTab';
 import CarpenterProfileDashboard from './components/CarpenterProfileDashboard';
-import { hasPermission, getDefaultTabForRole, getRoleDisplayName } from './permissions';
+import { hasPermission, getDefaultTabForRole, getRoleDisplayName, canMoveModuleRecordToTrash } from './permissions';
 import { usePreventNumberInputScroll } from './hooks/usePreventNumberInputScroll';
 
 // Utility icons
@@ -106,6 +109,11 @@ export default function App() {
   const [crmAction, setCrmAction] = React.useState<
     'add-customer' | 'new-quotation' | 'invoiced-all' | 'invoiced-received' | 'invoiced-due' | null
   >(null);
+  const [crmDeepLink, setCrmDeepLink] = React.useState<{
+    quoteId: string;
+    mode: 'quotation' | 'invoice';
+    nonce: number;
+  } | null>(null);
   const [workOrderDraft, setWorkOrderDraft] = React.useState<any>(null);
 
   // Active simulated user session (start as null to show login page by default)
@@ -266,11 +274,39 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePathname);
   }, [currentUser]);
 
+  const lastDeniedTabRef = React.useRef<string | null>(null);
+  const logAccessDeniedTelemetry = React.useCallback(
+    (entityType: string, entityId: string, summary: string, targetModule?: string) => {
+      if (!auth.currentUser || !currentUser) return;
+      recordClientTelemetryActivity({
+        actor: currentUser,
+        module: 'auth',
+        action: 'ACCESS_DENIED',
+        entityType,
+        entityId,
+        entityLabel: entityId,
+        summary,
+        ...(targetModule ? { metadata: { targetModule } } : {}),
+      }).catch(() => {});
+    },
+    [currentUser]
+  );
+
   // Enforce route-level and tab-level access control on any state change
   React.useEffect(() => {
     if (currentUser) {
       if (!hasPermission(currentUser.role, currentTab)) {
         console.warn(`Unauthorized tab access '${currentTab}' for role '${currentUser.role}'. Enforcing redirect.`);
+        const denialKey = `${currentUser.id}:${currentTab}`;
+        if (lastDeniedTabRef.current !== denialKey) {
+          lastDeniedTabRef.current = denialKey;
+          logAccessDeniedTelemetry(
+            'tab_access',
+            currentTab,
+            `Unauthorized tab access blocked for '${currentTab}' (${currentUser.role})`,
+            currentTab
+          );
+        }
         const defaultTab = getDefaultTabForRole(currentUser.role);
         setCurrentTab(defaultTab);
         setSelectedOrderId(null);
@@ -286,7 +322,7 @@ export default function App() {
         window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
       }
     }
-  }, [currentUser, currentTab]);
+  }, [currentUser, currentTab, logAccessDeniedTelemetry]);
 
   // Save database shifts on mutations
   const updateDbState = (newDb: AppState) => {
@@ -413,7 +449,7 @@ export default function App() {
           created_at: new Date().toISOString(),
         };
         newPayments.push(paymentRecord);
-        firebasePromises.push(savePaymentToFirebase(paymentRecord).catch(err => console.error("Payment save failed:", err)));
+        firebasePromises.push(savePaymentToFirebase(paymentRecord, currentUser).catch(err => console.error("Payment save failed:", err)));
       }
 
       const log: StatusLog = {
@@ -427,12 +463,20 @@ export default function App() {
         note: `Bespoke furniture order registered. Article Code: ${newOrder.article_no}.`,
       };
       newLogs.push(log);
-      firebasePromises.push(saveStatusLogToFirebase(log).catch(err => console.error("StatusLog save failed:", err)));
-      firebasePromises.push(saveOrderToFirebase(newOrder).catch(err => console.error("Order save failed:", err)));
+      if (!(currentUser && auth.currentUser)) {
+        firebasePromises.push(saveStatusLogToFirebase(log).catch(err => console.error("StatusLog save failed:", err)));
+      }
+      firebasePromises.push(
+        saveOrderToFirebase(newOrder, {
+          actor: currentUser,
+          statusLog: log,
+          isNew: true,
+        }).catch(err => console.error("Order save failed:", err))
+      );
     });
 
     if (newCustomer) {
-      firebasePromises.push(saveCustomerToFirebase(newCustomer).catch(err => console.error("Customer save failed:", err)));
+      firebasePromises.push(saveCustomerToFirebase(newCustomer, currentUser).catch(err => console.error("Customer save failed:", err)));
     }
 
     updateDbState({
@@ -461,19 +505,28 @@ export default function App() {
       statusLogs: freshLogs,
     });
 
-    // Write to Firestore asynchronously with catch guard
-    saveOrderToFirebase(updatedOrder).catch(err => console.error("Failed to update order in Firestore:", err));
-    if (newLog) {
+    // Write to Firestore atomically with activity proof when authenticated
+    saveOrderToFirebase(updatedOrder, {
+      actor: currentUser,
+      statusLog: newLog,
+    }).catch(err => console.error("Failed to update order in Firestore:", err));
+    if (newLog && !(currentUser && auth.currentUser)) {
       saveStatusLogToFirebase(newLog).catch(err => console.error("Failed to save status log in Firestore:", err));
     }
   };
 
   const handleDeleteOrder = async (orderId: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'orders', 'order')) {
+      logAccessDeniedTelemetry('order', orderId, `Permission denied deleting order ${orderId}`, 'orders');
+      alert('Permission Denied: Only Admin and Super Admin can move orders to Recently Deleted.');
+      return;
+    }
+
     const targetOrder = db.orders.find((o) => o.id === orderId);
     const label = targetOrder?.article_no ? `order ${targetOrder.article_no}` : "this order";
     if (
       !window.confirm(
-        `Are you sure you want to cancel and permanently delete ${label}? This will remove it from all sections including all carpenter and polish person workbenches, wood management, and reports. This action cannot be undone.`
+        `Move ${label} to Recently Deleted? Related status logs and payments will also be archived and can be restored by an Admin within 30 days.`
       )
     ) {
       return;
@@ -482,8 +535,8 @@ export default function App() {
     try {
       setIsDeletingOrderId(orderId);
 
-      // 1. Delete order permanently from Firestore database (which targetedly cascades related logs and payments)
-      await deleteOrderFromFirebase(orderId);
+      // 1. Archive order + related logs/payments atomically to Recently Deleted Trash
+      await deleteOrderFromFirebase(orderId, currentUser);
 
       // 2. Optimistically update local state immediately (onSnapshot will also seamlessly sync)
       updateDbState({
@@ -493,8 +546,8 @@ export default function App() {
         payments: db.payments.filter((p) => p.order_id !== orderId),
       });
     } catch (error: any) {
-      console.error("Failed to delete order from database:", error);
-      const message = error?.message || "Failed to permanently delete order from database. Please check your connection and try again.";
+      console.error("Failed to move order to Recently Deleted:", error);
+      const message = error?.message || "Failed to move order to Recently Deleted. Please check your connection and try again.";
       alert(`Error deleting order: ${message}`);
     } finally {
       setIsDeletingOrderId(null);
@@ -523,22 +576,36 @@ export default function App() {
       crmCustomers: updatedCrmCustomers,
     });
 
-    saveCustomerToFirebase(cust).catch((err) => console.error("Failed saving customer to Firebase:", err));
-    saveCRMCustomerToFirebase(synthesizedCrm).catch((err) => console.error("Failed saving CRM customer to Firebase:", err));
+    saveCustomerToFirebase(cust, currentUser).catch((err) => console.error("Failed saving customer to Firebase:", err));
+    saveCRMCustomerToFirebase(synthesizedCrm, currentUser).catch((err) => console.error("Failed saving CRM customer to Firebase:", err));
   };
 
-  const handleDeleteCustomer = (customerId: string) => {
-    if (!window.confirm("Are you sure you want to permanently delete this customer profile? This action cannot be undone.")) return;
+  const handleDeleteCustomer = async (customerId: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'customers', 'customer')) {
+      logAccessDeniedTelemetry('customer', customerId, `Permission denied deleting customer ${customerId}`, 'customers');
+      alert('Permission Denied: Only Admin and Super Admin can move customers to Recently Deleted.');
+      return;
+    }
+    if (!window.confirm("Move this customer profile to Recently Deleted? It can be restored by an Admin within 30 days.")) return;
     const targetId = customerId.trim();
-    const updated = db.customers.filter((c) => c.id !== targetId);
-    const updatedCrm = (db.crmCustomers || []).filter((c) => c && c.id && c.id.trim() !== targetId);
-    updateDbState({
-      ...db,
-      customers: updated,
-      crmCustomers: updatedCrm,
-    });
-    deleteCustomerFromFirebase(targetId).catch((err) => console.error("Failed deleting customer from Firebase:", err));
-    deleteCRMCustomerFromFirebase(targetId).catch((err) => console.error("Failed deleting CRM customer from Firebase:", err));
+    try {
+      if (currentUser && auth.currentUser) {
+        await archiveCustomerPairToTrash(targetId, currentUser);
+      } else {
+        await deleteCustomerFromFirebase(targetId);
+        await deleteCRMCustomerFromFirebase(targetId);
+      }
+      const updated = db.customers.filter((c) => c.id !== targetId);
+      const updatedCrm = (db.crmCustomers || []).filter((c) => c && c.id && c.id.trim() !== targetId);
+      updateDbState({
+        ...db,
+        customers: updated,
+        crmCustomers: updatedCrm,
+      });
+    } catch (err: any) {
+      console.error("Failed moving customer to Recently Deleted:", err);
+      alert(`Error deleting customer: ${err?.message || 'Permission or network failure.'}`);
+    }
   };
 
   const handleAddPayment = (payment: Payment) => {
@@ -554,8 +621,8 @@ export default function App() {
       payments: updatedPayments,
     });
 
-    // Write to Firestore asynchronously
-    savePaymentToFirebase(payment);
+    // Write to Firestore atomically with PAYMENT activity
+    savePaymentToFirebase(payment, currentUser);
   };
 
   const handleAddUser = (newUser: User) => {
@@ -575,7 +642,11 @@ export default function App() {
       auditLogs: updatedAuditLogs,
     });
 
-    saveUserToFirebase(newUser);
+    if (currentUser) {
+      saveUserWithActivityToFirebase(newUser, currentUser, true).catch(console.error);
+    } else {
+      saveUserToFirebase(newUser);
+    }
     syncOperatorInviteToFirebase(newUser);
     saveAuditLogToFirebase(auditLog);
   };
@@ -602,7 +673,11 @@ export default function App() {
       setCurrentUser(updatedUser);
     }
 
-    saveUserToFirebase(updatedUser);
+    if (currentUser) {
+      saveUserWithActivityToFirebase(updatedUser, currentUser, false).catch(console.error);
+    } else {
+      saveUserToFirebase(updatedUser);
+    }
     syncOperatorInviteToFirebase(updatedUser, previousUser?.email);
     if (updatedUser.auth_uid) {
       syncUserAuthMapToFirebase(updatedUser.auth_uid, updatedUser).catch(() => {});
@@ -610,9 +685,14 @@ export default function App() {
     saveAuditLogToFirebase(auditLog);
   };
 
-  const handleDeleteUser = (userId: string) => {
+  const handleDeleteUser = async (userId: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'users', 'user')) {
+      logAccessDeniedTelemetry('user', userId, `Permission denied revoking user ${userId}`, 'users');
+      alert('Permission Denied: Only Admin and Super Admin can revoke and archive staff accounts.');
+      return;
+    }
+
     const targetUser = db.users.find(u => u.id === userId);
-    const updatedUsers = db.users.filter((u) => u.id !== userId);
     const auditLog: AuditLog = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
       event_type: 'USER_DELETED',
@@ -621,22 +701,29 @@ export default function App() {
       details: `Revoked user authorization for "${targetUser?.name || userId}" (${targetUser?.email || 'N/A'})`,
       timestamp: new Date().toISOString()
     };
-    const updatedAuditLogs = [auditLog, ...(db.auditLogs || [])];
-    updateDbState({
-      ...db,
-      users: updatedUsers,
-      auditLogs: updatedAuditLogs,
-    });
 
-    if (currentUser && currentUser.id === userId) {
-      handleLogout();
-    }
+    try {
+      await deleteUserFromFirebase(userId, currentUser);
+      if (!(currentUser && auth.currentUser) && targetUser?.email) {
+        deleteOperatorInviteFromFirebase(targetUser.email).catch(console.error);
+      }
 
-    deleteUserFromFirebase(userId).catch(console.error);
-    if (targetUser?.email) {
-      deleteOperatorInviteFromFirebase(targetUser.email).catch(console.error);
+      const updatedUsers = db.users.filter((u) => u.id !== userId);
+      const updatedAuditLogs = [auditLog, ...(db.auditLogs || [])];
+      updateDbState({
+        ...db,
+        users: updatedUsers,
+        auditLogs: updatedAuditLogs,
+      });
+
+      if (currentUser && currentUser.id === userId) {
+        handleLogout();
+      }
+      saveAuditLogToFirebase(auditLog);
+    } catch (err: any) {
+      console.error("Failed archiving user:", err);
+      alert(`Error revoking user: ${err?.message || 'Permission or network failure.'}`);
     }
-    saveAuditLogToFirebase(auditLog);
   };
 
   // CRM CRUD State Handlers
@@ -665,23 +752,37 @@ export default function App() {
       customers: updatedCustomers,
     });
 
-    saveCRMCustomerToFirebase(cust).catch((err) => console.error("Failed saving CRM customer to Firebase:", err));
-    saveCustomerToFirebase(synthesizedCust).catch((err) => console.error("Failed syncing customer to Firebase:", err));
+    saveCRMCustomerToFirebase(cust, currentUser).catch((err) => console.error("Failed saving CRM customer to Firebase:", err));
+    saveCustomerToFirebase(synthesizedCust, currentUser).catch((err) => console.error("Failed syncing customer to Firebase:", err));
   };
 
   const handleDeleteCRMCustomer = async (id: string) => {
     if (!id) return;
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_customer')) {
+      logAccessDeniedTelemetry('crm_customer', id, `Permission denied deleting CRM customer ${id}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move CRM customers to Recently Deleted.');
+      return;
+    }
     const targetId = id.trim();
-    const updated = (db.crmCustomers || []).filter(c => c && c.id && c.id.trim() !== targetId);
-    const updatedCust = db.customers.filter((c) => c.id !== targetId);
-    updateDbState({ 
-      ...db, 
-      crmCustomers: updated,
-      customers: updatedCust,
-    });
-    if (targetId) {
-      deleteCRMCustomerFromFirebase(targetId).catch((err) => console.error("Failed to delete CRM customer from Firebase:", err));
-      deleteCustomerFromFirebase(targetId).catch((err) => console.error("Failed to delete Customer from Firebase:", err));
+    try {
+      if (targetId) {
+        if (currentUser && auth.currentUser) {
+          await archiveCustomerPairToTrash(targetId, currentUser);
+        } else {
+          await deleteCRMCustomerFromFirebase(targetId);
+          await deleteCustomerFromFirebase(targetId);
+        }
+      }
+      const updated = (db.crmCustomers || []).filter(c => c && c.id && c.id.trim() !== targetId);
+      const updatedCust = db.customers.filter((c) => c.id !== targetId);
+      updateDbState({ 
+        ...db, 
+        crmCustomers: updated,
+        customers: updatedCust,
+      });
+    } catch (err: any) {
+      console.error("Failed to move CRM customer to Recently Deleted:", err);
+      alert(`Error deleting CRM customer: ${err?.message || 'Permission or network failure.'}`);
     }
   };
 
@@ -716,7 +817,7 @@ export default function App() {
       ? currentDb.crmQuotations.map(q => q.id === sanitizedQuote.id ? sanitizedQuote : q)
       : [sanitizedQuote, ...currentDb.crmQuotations];
 
-    saveCRMQuotationToFirebase(sanitizedQuote).catch((err) => console.error("Failed saving quotation to Firebase:", err));
+    saveCRMQuotationToFirebase(sanitizedQuote, currentUser).catch((err) => console.error("Failed saving quotation to Firebase:", err));
 
     const grandTotal = Number(sanitizedQuote.totalAmount) || 0;
 
@@ -742,7 +843,7 @@ export default function App() {
           created_by: currentUser?.id || 'admin',
         };
         freshCustomers = [newCust, ...freshCustomers];
-        saveCustomerToFirebase(newCust).catch(err => console.error("Customer save failed:", err));
+        saveCustomerToFirebase(newCust, currentUser).catch(err => console.error("Customer save failed:", err));
       }
 
       // Update CRM customer status to Order Confirmed if appropriate
@@ -752,7 +853,7 @@ export default function App() {
           ...freshCrmCustomers[crmCustIdx],
           status: 'Order Confirmed'
         };
-        saveCRMCustomerToFirebase(freshCrmCustomers[crmCustIdx]).catch(err => console.error("CRM Customer save failed:", err));
+        saveCRMCustomerToFirebase(freshCrmCustomers[crmCustIdx], currentUser).catch(err => console.error("CRM Customer save failed:", err));
       }
 
       sanitizedQuote.items.forEach((item, idx) => {
@@ -798,7 +899,7 @@ export default function App() {
             updated_at: new Date().toISOString(),
           };
           freshOrders[existingOrderIndex] = updatedOrder;
-          saveOrderToFirebase(updatedOrder).catch(err => console.error("Order update failed:", err));
+          saveOrderToFirebase(updatedOrder, { actor: currentUser }).catch(err => console.error("Order update failed:", err));
 
           // Sync payment record
           const existingPayIdx = freshPayments.findIndex(p => p.order_id === updatedOrder.id);
@@ -819,7 +920,7 @@ export default function App() {
           } else {
             freshPayments = [paymentRecord, ...freshPayments];
           }
-          savePaymentToFirebase(paymentRecord).catch(err => console.error("Payment save failed:", err));
+          savePaymentToFirebase(paymentRecord, currentUser).catch(err => console.error("Payment save failed:", err));
         } else {
           // Create new order
           const orderId = sanitizedQuote.items.length > 1
@@ -874,7 +975,6 @@ export default function App() {
           };
 
           freshOrders = [newOrder, ...freshOrders];
-          saveOrderToFirebase(newOrder).catch(err => console.error("Order save failed:", err));
 
           // Create payment record for new order
           const paymentRecord: Payment = {
@@ -890,7 +990,7 @@ export default function App() {
             created_at: new Date().toISOString(),
           };
           freshPayments = [paymentRecord, ...freshPayments];
-          savePaymentToFirebase(paymentRecord).catch(err => console.error("Payment save failed:", err));
+          savePaymentToFirebase(paymentRecord, currentUser).catch(err => console.error("Payment save failed:", err));
 
           // Create status log
           const log: StatusLog = {
@@ -904,7 +1004,14 @@ export default function App() {
             note: `Production Order created from Quotation Invoice ${sanitizedQuote.id}. Article: ${artNo}. Item: ${item.furnitureItem}.`,
           };
           freshLogs = [log, ...freshLogs];
-          saveStatusLogToFirebase(log).catch(err => console.error("StatusLog save failed:", err));
+          saveOrderToFirebase(newOrder, {
+            actor: currentUser,
+            statusLog: log,
+            isNew: true,
+          }).catch(err => console.error("Order save failed:", err));
+          if (!(currentUser && auth.currentUser)) {
+            saveStatusLogToFirebase(log).catch(err => console.error("StatusLog save failed:", err));
+          }
         }
       });
 
@@ -926,7 +1033,7 @@ export default function App() {
       } else {
         freshCrmPayments = [crmPaymentRecord, ...freshCrmPayments];
       }
-      saveCRMPaymentToFirebase(crmPaymentRecord).catch(err => console.error("CRM Payment save failed:", err));
+      saveCRMPaymentToFirebase(crmPaymentRecord, currentUser).catch(err => console.error("CRM Payment save failed:", err));
 
       updateDbState({
         ...currentDb,
@@ -943,20 +1050,28 @@ export default function App() {
     }
   };
 
-  const handleDeleteCRMQuotation = (id: string) => {
+  const handleDeleteCRMQuotation = async (id: string) => {
     const targetId = (id || '').trim();
     if (!targetId) return;
-    setDb((currentDb) => {
-      const updated = (currentDb.crmQuotations || []).filter(
-        q => q && q.id && q.id.trim() !== targetId && (q.customer_name?.trim() || (q.items && q.items.length > 0))
-      );
-      const nextDb = { ...currentDb, crmQuotations: updated };
-      saveState(nextDb);
-      return nextDb;
-    });
-    deleteCRMQuotationFromFirebase(targetId).catch((err) =>
-      console.error("Failed to delete CRM quotation from Firebase:", err)
-    );
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_quotation')) {
+      logAccessDeniedTelemetry('crm_quotation', targetId, `Permission denied deleting quotation ${targetId}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move quotations to Recently Deleted.');
+      return;
+    }
+    try {
+      await deleteCRMQuotationFromFirebase(targetId, currentUser);
+      setDb((currentDb) => {
+        const updated = (currentDb.crmQuotations || []).filter(
+          q => q && q.id && q.id.trim() !== targetId && (q.customer_name?.trim() || (q.items && q.items.length > 0))
+        );
+        const nextDb = { ...currentDb, crmQuotations: updated };
+        saveState(nextDb);
+        return nextDb;
+      });
+    } catch (err: any) {
+      console.error("Failed to move CRM quotation to Recently Deleted:", err);
+      alert(`Error deleting quotation: ${err?.message || 'Permission or network failure.'}`);
+    }
   };
 
   const handleSaveCRMFollowUp = (item: CRMFollowUp) => {
@@ -965,13 +1080,23 @@ export default function App() {
       ? db.crmFollowUps.map(f => f.id === item.id ? item : f)
       : [item, ...db.crmFollowUps];
     updateDbState({ ...db, crmFollowUps: updated });
-    saveCRMFollowUpToFirebase(item);
+    saveCRMFollowUpToFirebase(item, currentUser).catch(console.error);
   };
 
-  const handleDeleteCRMFollowUp = (id: string) => {
-    const updated = db.crmFollowUps.filter(f => f.id !== id);
-    updateDbState({ ...db, crmFollowUps: updated });
-    deleteCRMFollowUpFromFirebase(id);
+  const handleDeleteCRMFollowUp = async (id: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_followup')) {
+      logAccessDeniedTelemetry('crm_followup', id, `Permission denied deleting follow-up ${id}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move follow-ups to Recently Deleted.');
+      return;
+    }
+    try {
+      await deleteCRMFollowUpFromFirebase(id, currentUser);
+      const updated = db.crmFollowUps.filter(f => f.id !== id);
+      updateDbState({ ...db, crmFollowUps: updated });
+    } catch (err: any) {
+      console.error("Failed to move CRM follow-up to Recently Deleted:", err);
+      alert(`Error deleting follow-up: ${err?.message || 'Permission or network failure.'}`);
+    }
   };
 
   const handleSaveCRMPayment = (item: CRMPayment) => {
@@ -980,13 +1105,23 @@ export default function App() {
       ? db.crmPayments.map(p => p.id === item.id ? item : p)
       : [item, ...db.crmPayments];
     updateDbState({ ...db, crmPayments: updated });
-    saveCRMPaymentToFirebase(item);
+    saveCRMPaymentToFirebase(item, currentUser);
   };
 
-  const handleDeleteCRMPayment = (id: string) => {
-    const updated = db.crmPayments.filter(p => p.id !== id);
-    updateDbState({ ...db, crmPayments: updated });
-    deleteCRMPaymentFromFirebase(id);
+  const handleDeleteCRMPayment = async (id: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_payment')) {
+      logAccessDeniedTelemetry('crm_payment', id, `Permission denied deleting CRM payment ${id}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move CRM payments to Recently Deleted.');
+      return;
+    }
+    try {
+      await deleteCRMPaymentFromFirebase(id, currentUser);
+      const updated = db.crmPayments.filter(p => p.id !== id);
+      updateDbState({ ...db, crmPayments: updated });
+    } catch (err: any) {
+      console.error("Failed to move CRM payment to Recently Deleted:", err);
+      alert(`Error deleting CRM payment: ${err?.message || 'Permission or network failure.'}`);
+    }
   };
 
   const handleSaveCRMNote = (item: CRMNote) => {
@@ -995,13 +1130,23 @@ export default function App() {
       ? db.crmNotes.map(n => n.id === item.id ? item : n)
       : [item, ...db.crmNotes];
     updateDbState({ ...db, crmNotes: updated });
-    saveCRMNoteToFirebase(item);
+    saveCRMNoteToFirebase(item, currentUser).catch(console.error);
   };
 
-  const handleDeleteCRMNote = (id: string) => {
-    const updated = db.crmNotes.filter(n => n.id !== id);
-    updateDbState({ ...db, crmNotes: updated });
-    deleteCRMNoteFromFirebase(id);
+  const handleDeleteCRMNote = async (id: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_note')) {
+      logAccessDeniedTelemetry('crm_note', id, `Permission denied deleting CRM note ${id}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move CRM notes to Recently Deleted.');
+      return;
+    }
+    try {
+      await deleteCRMNoteFromFirebase(id, currentUser);
+      const updated = db.crmNotes.filter(n => n.id !== id);
+      updateDbState({ ...db, crmNotes: updated });
+    } catch (err: any) {
+      console.error("Failed to move CRM note to Recently Deleted:", err);
+      alert(`Error deleting CRM note: ${err?.message || 'Permission or network failure.'}`);
+    }
   };
 
   const handleSaveCRMAttachment = (item: CRMAttachment) => {
@@ -1010,13 +1155,23 @@ export default function App() {
       ? db.crmAttachments.map(a => a.id === item.id ? item : a)
       : [item, ...db.crmAttachments];
     updateDbState({ ...db, crmAttachments: updated });
-    saveCRMAttachmentToFirebase(item);
+    saveCRMAttachmentToFirebase(item, currentUser).catch(console.error);
   };
 
-  const handleDeleteCRMAttachment = (id: string) => {
-    const updated = db.crmAttachments.filter(a => a.id !== id);
-    updateDbState({ ...db, crmAttachments: updated });
-    deleteCRMAttachmentFromFirebase(id);
+  const handleDeleteCRMAttachment = async (id: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'crm', 'crm_attachment')) {
+      logAccessDeniedTelemetry('crm_attachment', id, `Permission denied deleting CRM attachment ${id}`, 'crm');
+      alert('Permission Denied: Only Admin and Super Admin can move CRM attachments to Recently Deleted.');
+      return;
+    }
+    try {
+      await deleteCRMAttachmentFromFirebase(id, currentUser);
+      const updated = db.crmAttachments.filter(a => a.id !== id);
+      updateDbState({ ...db, crmAttachments: updated });
+    } catch (err: any) {
+      console.error("Failed to move CRM attachment to Recently Deleted:", err);
+      alert(`Error deleting CRM attachment: ${err?.message || 'Permission or network failure.'}`);
+    }
   };
 
   const handleSaveCRMTimelineEvent = (item: CRMTimelineEvent) => {
@@ -1060,35 +1215,41 @@ export default function App() {
       auditLogs: [auditLog, ...(currentDb.auditLogs || [])],
     });
 
-    await saveCNCJobToFirebase(job);
+    await saveCNCJobToFirebase(job, currentUser);
     saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
   };
 
-  const handleDeleteCNCJob = (jobId: string) => {
-    if (currentUser && isOperatorRole(currentUser.role)) {
-      console.warn('Permission Denied: CNC Operators cannot delete CNC job records.');
+  const handleDeleteCNCJob = async (jobId: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'cnc_workshop', 'cnc_job') || (currentUser && isOperatorRole(currentUser.role))) {
+      console.warn('Permission Denied: Not authorized to delete CNC job records.');
+      logAccessDeniedTelemetry('cnc_job', jobId, `Permission denied deleting CNC job ${jobId}`, 'cnc_workshop');
+      alert('Permission Denied: You are not authorized to delete CNC job records.');
       return;
     }
     const targetJob = (db.cncJobs || []).find((j) => j.id === jobId);
-    const updatedJobs = (db.cncJobs || []).filter((j) => j.id !== jobId);
 
     const auditLog: AuditLog = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
       event_type: 'STATUS_CHANGED',
       user_email: currentUser?.email || 'Admin',
       user_role: currentUser?.role || 'admin',
-      details: `Deleted CNC job "${targetJob?.article_no || targetJob?.job_number || jobId}"`,
+      details: `Moved CNC job "${targetJob?.article_no || targetJob?.job_number || jobId}" to Recently Deleted`,
       timestamp: new Date().toISOString(),
     };
 
-    updateDbState({
-      ...db,
-      cncJobs: updatedJobs,
-      auditLogs: [auditLog, ...(db.auditLogs || [])],
-    });
-
-    deleteCNCJobFromFirebase(jobId).catch((err) => console.error("Failed to delete CNC job from Firebase:", err));
-    saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
+    try {
+      await deleteCNCJobFromFirebase(jobId, currentUser);
+      const updatedJobs = (db.cncJobs || []).filter((j) => j.id !== jobId);
+      updateDbState({
+        ...db,
+        cncJobs: updatedJobs,
+        auditLogs: [auditLog, ...(db.auditLogs || [])],
+      });
+      saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
+    } catch (err: any) {
+      console.error("Failed to move CNC job to Recently Deleted:", err);
+      alert(`Error deleting CNC job: ${err?.message || 'Permission or network failure.'}`);
+    }
   };
 
   const handleSaveCNCTool = (tool: CNCTool) => {
@@ -1112,31 +1273,40 @@ export default function App() {
       auditLogs: [auditLog, ...(db.auditLogs || [])],
     });
 
-    saveCNCToolToFirebase(tool).catch((err) => console.error("Failed to save CNC tool to Firebase:", err));
+    saveCNCToolToFirebase(tool, currentUser).catch((err) => console.error("Failed to save CNC tool to Firebase:", err));
     saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
   };
 
-  const handleDeleteCNCTool = (toolId: string) => {
+  const handleDeleteCNCTool = async (toolId: string) => {
+    if (!canMoveModuleRecordToTrash(currentUser, 'cnc_workshop', 'cnc_tool')) {
+      logAccessDeniedTelemetry('cnc_tool', toolId, `Permission denied deleting CNC tool ${toolId}`, 'cnc_workshop');
+      alert('Permission Denied: You are not authorized to delete CNC tool records.');
+      return;
+    }
     const targetTool = (db.cncTools || []).find((t) => t.id === toolId);
-    const updatedTools = (db.cncTools || []).filter((t) => t.id !== toolId);
 
     const auditLog: AuditLog = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
       event_type: 'STATUS_CHANGED',
       user_email: currentUser?.email || 'Admin',
       user_role: currentUser?.role || 'admin',
-      details: `Deleted CNC tool "${targetTool?.name || toolId}" (${targetTool?.tool_code || 'N/A'})`,
+      details: `Moved CNC tool "${targetTool?.name || toolId}" (${targetTool?.tool_code || 'N/A'}) to Recently Deleted`,
       timestamp: new Date().toISOString(),
     };
 
-    updateDbState({
-      ...db,
-      cncTools: updatedTools,
-      auditLogs: [auditLog, ...(db.auditLogs || [])],
-    });
-
-    deleteCNCToolFromFirebase(toolId).catch((err) => console.error("Failed to delete CNC tool from Firebase:", err));
-    saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
+    try {
+      await deleteCNCToolFromFirebase(toolId, currentUser);
+      const updatedTools = (db.cncTools || []).filter((t) => t.id !== toolId);
+      updateDbState({
+        ...db,
+        cncTools: updatedTools,
+        auditLogs: [auditLog, ...(db.auditLogs || [])],
+      });
+      saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
+    } catch (err: any) {
+      console.error("Failed to move CNC tool to Recently Deleted:", err);
+      alert(`Error deleting CNC tool: ${err?.message || 'Permission or network failure.'}`);
+    }
   };
 
   // Nav to specific order details tab
@@ -1354,6 +1524,8 @@ export default function App() {
                 }}
                 crmAction={crmAction}
                 onResetCrmAction={() => setCrmAction(null)}
+                crmDeepLink={crmDeepLink}
+                onResetCrmDeepLink={() => setCrmDeepLink(null)}
                 onViewOrder={handleViewOrder}
               />
             </motion.div>
@@ -1687,6 +1859,9 @@ export default function App() {
                 orders={db.orders}
                 users={db.users}
                 customers={db.customers}
+                crmCustomers={db.crmCustomers}
+                crmQuotations={db.crmQuotations}
+                crmPayments={db.crmPayments}
                 statusLogs={db.statusLogs}
                 payments={db.payments}
                 onBack={() => {
@@ -1695,6 +1870,10 @@ export default function App() {
                 }}
                 onUpdateOrder={handleUpdateOrder}
                 onAddPayment={handleAddPayment}
+                onNavigateToCRMQuotation={(quoteId, mode) => {
+                  setCrmDeepLink({ quoteId, mode: mode || 'quotation', nonce: Date.now() });
+                  setCurrentTab('crm');
+                }}
                 currentUser={currentUser}
               />
             </motion.div>

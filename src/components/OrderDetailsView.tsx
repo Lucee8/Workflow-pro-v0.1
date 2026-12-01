@@ -5,7 +5,20 @@
 
 import React from 'react';
 import { motion } from 'motion/react';
-import { Order, User, Customer, OrderStage, StatusLog, Payment, normalizeStage, QCFailureInfo } from '../types';
+import {
+  Order,
+  User,
+  Customer,
+  CRMCustomer,
+  CRMQuotation,
+  CRMPayment,
+  OrderStage,
+  StatusLog,
+  Payment,
+  normalizeStage,
+  QCFailureInfo,
+} from '../types';
+import OrderQuotationAccess from './OrderQuotationAccess';
 import { generateUUID } from '../db/store';
 import { formatToDDMMYYYY, parseToInputDate, compressImage } from '../utils';
 import { 
@@ -37,11 +50,18 @@ interface OrderDetailsViewProps {
   orders: Order[];
   users: User[];
   customers: Customer[];
+  crmCustomers?: CRMCustomer[];
+  crmQuotations?: CRMQuotation[];
+  crmPayments?: CRMPayment[];
   statusLogs: StatusLog[];
   payments: Payment[];
   onBack: () => void;
   onUpdateOrder: (updatedOrder: Order, newLog?: StatusLog) => void;
   onAddPayment: (p: Payment) => void;
+  onNavigateToCRMQuotation?: (
+    quoteId: string,
+    mode?: 'quotation' | 'invoice'
+  ) => void;
   currentUser: User;
 }
 
@@ -50,11 +70,15 @@ export default function OrderDetailsView({
   orders,
   users,
   customers,
+  crmCustomers = [],
+  crmQuotations = [],
+  crmPayments = [],
   statusLogs,
   payments = [],
   onBack,
   onUpdateOrder,
   onAddPayment,
+  onNavigateToCRMQuotation,
   currentUser,
 }: OrderDetailsViewProps) {
   const order = orders.find((o) => o.id === orderId);
@@ -771,8 +795,8 @@ export default function OrderDetailsView({
       </div>
 
       {/* Main Order Title bar detail */}
-      <div className="bg-[#fcfcfb] border border-stone-200 rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
-        <div className="space-y-1">
+      <div className="bg-[#fcfcfb] border border-stone-200 rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-xs">
+        <div className="space-y-1 min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <h1 className="text-xl md:text-2xl font-black font-display text-stone-900 tracking-tight">{order.article_no}</h1>
             <span
@@ -800,8 +824,21 @@ export default function OrderDetailsView({
           </p>
         </div>
 
+        {/* Quotation / Invoice quick-access component in header */}
+        <OrderQuotationAccess
+          order={order}
+          orders={orders}
+          customers={customers}
+          crmCustomers={crmCustomers}
+          crmQuotations={crmQuotations}
+          crmPayments={crmPayments}
+          payments={payments}
+          currentUser={currentUser}
+          onNavigateToCRMQuotation={onNavigateToCRMQuotation}
+        />
+
         {/* Dense visual dates metadata row */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 bg-white p-3 rounded-xl border border-stone-150 font-sans text-xs">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 bg-white p-3 rounded-xl border border-stone-150 font-sans text-xs shrink-0">
           <div>
             <span className="text-[10px] text-stone-400 font-bold block uppercase">Order Date</span>
             <strong className="text-stone-850 mt-0.5 block">{formatToDDMMYYYY(order.order_date)}</strong>

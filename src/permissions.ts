@@ -3,13 +3,44 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { UserRole } from './types';
+import { TrashEntityType, TrashModule, UserRole } from './types';
+
+/**
+ * Canonical Owner bootstrap email aligned with Firestore rules `isBootstrapAdmin()`.
+ * Resolves the legacy `role: 'admin'` stored on the owner's production/seed user record
+ * to Super Admin / Owner authority without modifying any production `/users` document.
+ */
+export const OWNER_ACCOUNT_EMAIL = 'luceecode@gmail.com';
+
+export type AuthorizableUser =
+  | {
+      id?: string;
+      email?: string | null;
+      role?: UserRole | string | null;
+      status?: string;
+      is_active?: boolean;
+      permissions?: string[];
+      google_linked?: boolean;
+    }
+  | null
+  | undefined;
+
+/**
+ * Permissions strictly reserved for Super Admin (or verified Owner account) regardless of Admin '*' wildcard.
+ * Permanent deletion and expired Trash cleanup cannot be executed by standard Admins.
+ */
+export const SUPER_ADMIN_ONLY_PERMISSIONS = new Set([
+  'recentlydeletedpurge',
+  'trashpermanentdelete',
+  'trashcleanupexpired',
+]);
 
 /**
  * Centralized Role-Based Access Control (RBAC) Permissions Map
  * Single source of truth for all role authorization across the application.
  */
 export const ROLE_PERMISSIONS: Record<string, string[]> = {
+  SUPER_ADMIN: ['*'],
   ADMIN: ['*'],
   MANAGER: [
     'crm',
@@ -40,23 +71,78 @@ export const ROLE_PERMISSIONS: Record<string, string[]> = {
     'orders',
     'order_details',
   ],
-    CNC_WORKSHOP: [
+  CNC_WORKSHOP: [
     'cnc_workshop',
     'orders',
     'order_details',
   ],
+  CNC_OPERATOR: [
+    'cnc_workshop',
+  ],
+  OPERATOR: [
+    'cnc_workshop',
+  ],
 };
 
+function normalizeRoleKey(role: UserRole | string | undefined | null): string {
+  if (!role) return '';
+  return String(role).trim().toUpperCase().replace(/[\s-]+/g, '_');
+}
+
+export function isActiveUserRecord(user: AuthorizableUser): boolean {
+  if (!user) return false;
+  if (user.is_active === false) return false;
+  const status = (user.status || (user.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
+  return status === 'ACTIVE';
+}
+
+export function isOwnerEmail(email?: string | null): boolean {
+  return typeof email === 'string' && email.trim().toLowerCase() === OWNER_ACCOUNT_EMAIL;
+}
+
+export function isOwnerAccount(user: AuthorizableUser): boolean {
+  return isActiveUserRecord(user) && isOwnerEmail(user?.email);
+}
+
 /**
- * Check whether a given user role has permission to access a specific module or feature.
+ * Returns true if the user is active AND either holds `role === 'super_admin'`
+ * OR is the verified owner account (`luceecode@gmail.com`).
+ * Standard `admin` accounts without owner email remain excluded.
+ */
+export function isSuperAdminUser(user: AuthorizableUser): boolean {
+  if (!isActiveUserRecord(user)) return false;
+  return normalizeRoleKey(user?.role) === 'SUPER_ADMIN' || isOwnerEmail(user?.email);
+}
+
+/**
+ * Resolves the effective authorization tier for UI/RBAC gates without mutating
+ * stored user records (preserves existing production `user_lucee_gmail` doc).
+ */
+export function getEffectiveUserRole(user: AuthorizableUser): UserRole | string {
+  if (!user) return 'unknown';
+  if (isOwnerAccount(user)) return 'super_admin';
+  return user.role || 'unknown';
+}
+
+/**
+ * Check whether a given user role string has permission to access a module/feature.
+ * Note: Role-string-only calls cannot identify the owner email, so Super Admin-only
+ * permissions require `role === 'super_admin'` here; prefer `isUserAuthorized(user, ...)`
+ * when evaluating a full `User` profile.
  */
 export function hasPermission(role: UserRole | string | undefined | null, permission: string): boolean {
   if (!role) return false;
-  const normalizedRole = role.toUpperCase().replace(/\s+/g, '_');
+  const normalizedRole = normalizeRoleKey(role);
+  const normalizedTarget = permission.toLowerCase().replace(/[-_]/g, '');
+
+  // Super Admin-only operations bypass the standard ADMIN '*' wildcard
+  if (SUPER_ADMIN_ONLY_PERMISSIONS.has(normalizedTarget)) {
+    return normalizedRole === 'SUPER_ADMIN';
+  }
+
   const allowed = ROLE_PERMISSIONS[normalizedRole] || [];
   if (allowed.includes('*')) return true;
 
-  const normalizedTarget = permission.toLowerCase().replace(/[-_]/g, '');
   return allowed.some((p) => {
     if (p === permission) return true;
     const normP = p.toLowerCase().replace(/[-_]/g, '');
@@ -65,26 +151,77 @@ export function hasPermission(role: UserRole | string | undefined | null, permis
 }
 
 /**
- * Robust authorization validator checking user existence, ACTIVE status, and role/custom permissions.
- * Fails closed on any invalid status or missing permission.
+ * Robust authorization validator checking user existence, ACTIVE status, owner elevation,
+ * and role/custom permissions. Fails closed on any invalid status or missing permission.
  */
-export function isUserAuthorized(
-  user: { role?: UserRole | string; status?: string; is_active?: boolean; permissions?: string[] } | null | undefined,
-  permission: string
-): boolean {
-  if (!user) return false;
-  
-  // Enforce ACTIVE status only
-  const status = (user.status || (user.is_active ? 'ACTIVE' : 'INACTIVE')).toUpperCase();
-  if (status !== 'ACTIVE') return false;
+export function isUserAuthorized(user: AuthorizableUser, permission: string): boolean {
+  if (!isActiveUserRecord(user)) return false;
+  if (isSuperAdminUser(user)) return true;
 
-  // Custom assigned permissions override if present
-  if (user.permissions && Array.isArray(user.permissions)) {
+  const normalizedTarget = permission.toLowerCase().replace(/[-_]/g, '');
+  if (SUPER_ADMIN_ONLY_PERMISSIONS.has(normalizedTarget)) {
+    return false;
+  }
+
+  // Custom assigned permissions override if present (never bypasses SUPER_ADMIN_ONLY_PERMISSIONS)
+  if (user?.permissions && Array.isArray(user.permissions)) {
     if (user.permissions.includes('*')) return true;
     if (user.permissions.includes(permission)) return true;
   }
 
-  return hasPermission(user.role, permission);
+  return hasPermission(user?.role, permission);
+}
+
+/**
+ * Recently Deleted & Activity Timeline Authorization Helpers (Phase 1 Policy)
+ * - View Recently Deleted: Admin, Super Admin & Owner only
+ * - Restore from Recently Deleted: Admin, Super Admin & Owner only
+ * - Permanent Deletion / Expired Cleanup: Super Admin & Owner only
+ * - View Activity Timeline: Admin, Super Admin & Owner only
+ */
+export function canViewRecentlyDeleted(user: AuthorizableUser): boolean {
+  return isUserAuthorized(user, 'recently_deleted');
+}
+
+export function canRestoreRecentlyDeleted(user: AuthorizableUser): boolean {
+  return isUserAuthorized(user, 'recently_deleted_restore');
+}
+
+export function canPermanentlyDeleteTrash(user: AuthorizableUser): boolean {
+  return isUserAuthorized(user, 'recently_deleted_purge');
+}
+
+export function canViewActivityTimeline(user: AuthorizableUser): boolean {
+  return isUserAuthorized(user, 'activity_timeline');
+}
+
+/**
+ * Strict module + entity Trash archival authorization aligned 1-to-1 with Firestore rules.
+ * Users cannot archive records in modules/entities they are not authorized to delete.
+ */
+export function canMoveModuleRecordToTrash(
+  user: AuthorizableUser,
+  module: TrashModule,
+  entityType?: TrashEntityType
+): boolean {
+  if (!isActiveUserRecord(user)) return false;
+  if (isSuperAdminUser(user)) return true;
+
+  const normalizedRole = normalizeRoleKey(user?.role);
+  if (normalizedRole === 'ADMIN') return true;
+
+  if (normalizedRole === 'CNC_MANAGER' || normalizedRole === 'CNC_WORKSHOP') {
+    if (module !== 'cnc_workshop') return false;
+    return !entityType || entityType === 'cnc_job' || entityType === 'cnc_program_file' || entityType === 'cnc_tool';
+  }
+
+  if (normalizedRole === 'CNC_OPERATOR' || normalizedRole === 'OPERATOR') {
+    // Operators may only delete/archive program files on CNC jobs assigned to them (verified in Firestore rules)
+    return module === 'cnc_workshop' && entityType === 'cnc_program_file';
+  }
+
+  // manager, wood_tab_manager, carpenter, polish_person, qc_staff have no Firestore delete permissions
+  return false;
 }
 
 /**
@@ -92,11 +229,11 @@ export function isUserAuthorized(
  */
 export function getDefaultTabForRole(role: UserRole | string | undefined | null): string {
   if (!role) return 'dashboard';
-  const normalized = role.toLowerCase().replace(/[\s-]/g, '_');
-  if (normalized === 'admin') return 'dashboard';
+  const normalized = role.toLowerCase().replace(/[\s-]+/g, '_');
+  if (normalized === 'admin' || normalized === 'super_admin') return 'dashboard';
   if (normalized === 'manager') return 'orders';
   if (normalized === 'wood_tab_manager') return 'wood_management';
-  if (normalized === 'cnc_manager' || normalized === 'cnc_workshop') return 'cnc_workshop';
+  if (normalized === 'cnc_manager' || normalized === 'cnc_workshop' || normalized === 'cnc_operator' || normalized === 'operator') return 'cnc_workshop';
   if (normalized === 'carpenter' || normalized === 'polish_person' || normalized === 'qc_staff') return 'my_orders';
   return 'dashboard';
 }
@@ -106,8 +243,10 @@ export function getDefaultTabForRole(role: UserRole | string | undefined | null)
  */
 export function getRoleDisplayName(role: UserRole | string | undefined | null): string {
   if (!role) return 'Unknown';
-  const normalized = role.toLowerCase().replace(/[\s-]/g, '_');
+  const normalized = role.toLowerCase().replace(/[\s-]+/g, '_');
   switch (normalized) {
+    case 'super_admin':
+      return 'Super Admin';
     case 'admin':
       return 'Administrator';
     case 'manager':
@@ -115,10 +254,12 @@ export function getRoleDisplayName(role: UserRole | string | undefined | null): 
     case 'wood_tab_manager':
       return 'Wood Tab Manager';
     case 'cnc_workshop':
-      return 'CNC Workshop';
     case 'cnc_manager':
       return 'CNC Workshop';
-      case 'carpenter':
+    case 'cnc_operator':
+    case 'operator':
+      return 'CNC Operator';
+    case 'carpenter':
       return 'Carpenter';
     case 'polish_person':
       return 'Polish Person';

@@ -438,6 +438,8 @@ export function OrderShippingLabelModal({ order, context, onClose }: ShippingLab
 interface QuotationContextModalProps {
   quotation: CRMQuotation;
   context: ResolvedOrderDetailsContext;
+  customerName?: string;
+  statusLabel?: string;
   onClose: () => void;
   onGoToCRM: () => void;
 }
@@ -445,26 +447,62 @@ interface QuotationContextModalProps {
 export function QuotationContextModal({
   quotation,
   context,
+  customerName,
+  statusLabel,
   onClose,
   onGoToCRM,
 }: QuotationContextModalProps) {
+  const items = Array.isArray(quotation.items) ? quotation.items : [];
+  const itemSubtotal = items.reduce(
+    (sum, item) => sum + (Number(item.unitPrice) || 0) * Math.max(1, Number(item.quantity) || 1),
+    0
+  );
+  const subtotal = quotation.subtotal !== undefined ? Number(quotation.subtotal) || 0 : itemSubtotal;
+  const transportationCharges = Number(quotation.transportation_charges) || 0;
+  const totalDiscount =
+    quotation.discount !== undefined
+      ? Number(quotation.discount) || 0
+      : items.reduce((sum, item) => sum + (Number(item.discount) || 0), 0);
+  const totalGstAmount =
+    quotation.gstAmount !== undefined
+      ? Number(quotation.gstAmount) || 0
+      : items.reduce((sum, item) => {
+          const taxable = Math.max(
+            0,
+            (Number(item.unitPrice) || 0) * Math.max(1, Number(item.quantity) || 1) -
+              (Number(item.discount) || 0)
+          );
+          return sum + Math.round(taxable * ((Number(item.gst) || 0) / 100));
+        }, 0);
+  const grandTotal = Number(quotation.totalAmount) || context.quoteTotal || 0;
+  const resolvedCustomerName = customerName || quotation.customer_name || context.customerName;
+  const resolvedStatus = statusLabel || (quotation.status === 'INVOICED' ? 'Invoiced' : quotation.status);
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-stone-200 overflow-hidden">
+    <div
+      className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+    >
+      <div
+        className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-stone-200 overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="px-5 py-4 bg-[#4a2c1b] text-white flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <FileText size={18} className="text-amber-300" />
-            <div>
-              <h3 className="text-sm font-bold">Quotation Reference: {quotation.id}</h3>
-              <p className="text-[11px] text-amber-200/80">
-                {quotation.customer_name} • Status: {quotation.status}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <FileText size={18} className="text-amber-300 shrink-0" />
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold truncate">CRM Quotation: {quotation.id}</h3>
+              <p className="text-[11px] text-amber-200/80 truncate">
+                {resolvedCustomerName} • Status: {resolvedStatus}
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-amber-200 hover:text-white hover:bg-white/10 transition cursor-pointer"
+            className="p-1.5 rounded-lg text-amber-200 hover:text-white hover:bg-white/10 transition cursor-pointer shrink-0"
             aria-label="Close Quotation modal"
           >
             <X size={16} />
@@ -472,59 +510,122 @@ export function QuotationContextModal({
         </div>
 
         <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
-          <div className="grid grid-cols-3 gap-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
             <div className="p-3 rounded-xl bg-stone-50 border border-stone-200">
-              <span className="text-[10px] font-mono uppercase text-stone-500 block">Quote Total</span>
+              <span className="text-[10px] font-mono uppercase text-stone-500 block">Quotation Total</span>
               <strong className="text-base font-black text-stone-900 font-mono tabular-nums">
-                {formatCurrencyINR(context.quoteTotal)}
+                {formatCurrencyINR(grandTotal)}
               </strong>
             </div>
             <div className="p-3 rounded-xl bg-stone-50 border border-stone-200">
-              <span className="text-[10px] font-mono uppercase text-stone-500 block">Advance Logged</span>
-              <strong className="text-base font-black text-emerald-700 font-mono tabular-nums">
-                {formatCurrencyINR(context.advancePaid)}
+              <span className="text-[10px] font-mono uppercase text-stone-500 block">Created Date</span>
+              <strong className="text-sm font-bold text-stone-900 font-mono tabular-nums mt-0.5 block">
+                {formatToDDMMYYYY(quotation.created_at) || '—'}
               </strong>
             </div>
             <div className="p-3 rounded-xl bg-stone-50 border border-stone-200">
-              <span className="text-[10px] font-mono uppercase text-stone-500 block">Balance Due</span>
-              <strong className="text-base font-black text-[#e05e00] font-mono tabular-nums">
-                {formatCurrencyINR(context.balanceDue)}
+              <span className="text-[10px] font-mono uppercase text-stone-500 block">Valid Until</span>
+              <strong className="text-sm font-bold text-stone-900 font-mono tabular-nums mt-0.5 block">
+                {formatToDDMMYYYY(quotation.validUntil) || '—'}
               </strong>
             </div>
           </div>
 
           <div className="border border-stone-200 rounded-xl overflow-hidden">
             <div className="px-3.5 py-2 bg-stone-50 border-b border-stone-200 text-xs font-bold text-stone-700 flex justify-between">
-              <span>Quotation Line Items ({quotation.items?.length || 0})</span>
-              <span className="font-mono text-stone-500">
-                Valid Until: {formatToDDMMYYYY(quotation.validUntil) || '—'}
-              </span>
+              <span>Quotation Line Items ({items.length})</span>
+              <span className="font-mono text-stone-500">Status: {resolvedStatus}</span>
             </div>
             <div className="divide-y divide-stone-100">
-              {(quotation.items || []).map((item, idx) => (
-                <div key={item.id || idx} className="p-3 flex items-center justify-between gap-3 text-xs">
-                  <div className="min-w-0">
-                    <p className="font-bold text-stone-900 truncate">{item.furnitureItem}</p>
-                    <p className="text-[11px] text-stone-500">
-                      {[item.material, item.dimensions, `Qty: ${item.quantity}`].filter(Boolean).join(' • ')}
-                    </p>
-                  </div>
-                  <div className="text-right font-mono font-bold text-stone-900 shrink-0 tabular-nums">
-                    {formatCurrencyINR(
-                      Number(item.totalAmount) || (Number(item.quantity) || 1) * (Number(item.unitPrice) || 0)
-                    )}
-                  </div>
+              {items.length > 0 ? (
+                items.map((item, idx) => {
+                  const qty = Math.max(1, Number(item.quantity) || 1);
+                  const unitPrice = Number(item.unitPrice) || 0;
+                  const lineTotal = Number(item.totalAmount) || qty * unitPrice;
+                  return (
+                    <div key={item.id || idx} className="p-3 flex items-center justify-between gap-3 text-xs">
+                      <div className="min-w-0">
+                        <p className="font-bold text-stone-900 truncate">{item.furnitureItem}</p>
+                        <p className="text-[11px] text-stone-500">
+                          {[
+                            item.material,
+                            item.dimensions,
+                            `Qty: ${qty}`,
+                            `Unit: ${formatCurrencyINR(unitPrice)}`,
+                          ]
+                            .filter(Boolean)
+                            .join(' • ')}
+                        </p>
+                      </div>
+                      <div className="text-right font-mono font-bold text-stone-900 shrink-0 tabular-nums">
+                        {formatCurrencyINR(lineTotal)}
+                      </div>
+                    </div>
+                  );
+                })
+              ) : (
+                <div className="p-4 text-center text-xs text-stone-500">
+                  No itemized products recorded on this quotation.
                 </div>
-              ))}
+              )}
             </div>
           </div>
 
-          {quotation.notes && (
-            <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200/80 text-xs text-stone-700">
-              <strong className="block text-[10px] font-mono uppercase text-amber-900 mb-0.5">
-                Quotation Notes
-              </strong>
-              {quotation.notes}
+          <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-1.5 text-xs font-mono">
+            <div className="flex justify-between text-stone-600">
+              <span>Subtotal</span>
+              <span className="tabular-nums">{formatCurrencyINR(subtotal)}</span>
+            </div>
+            {transportationCharges > 0 && (
+              <div className="flex justify-between text-stone-600">
+                <span>Transportation</span>
+                <span className="tabular-nums">{formatCurrencyINR(transportationCharges)}</span>
+              </div>
+            )}
+            {totalDiscount > 0 && (
+              <div className="flex justify-between text-emerald-700">
+                <span>Discount</span>
+                <span className="tabular-nums">-{formatCurrencyINR(totalDiscount)}</span>
+              </div>
+            )}
+            {totalGstAmount > 0 && (
+              <div className="flex justify-between text-stone-600">
+                <span>GST ({quotation.gst || 0}%)</span>
+                <span className="tabular-nums">{formatCurrencyINR(totalGstAmount)}</span>
+              </div>
+            )}
+            <div className="border-t border-stone-200 pt-1.5 flex justify-between font-bold text-stone-950 text-sm">
+              <span>Grand Total</span>
+              <span className="tabular-nums">{formatCurrencyINR(grandTotal)}</span>
+            </div>
+          </div>
+
+          {(quotation.paymentTerms || quotation.deliveryTerms || quotation.notes) && (
+            <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200/80 text-xs text-stone-700 space-y-1.5">
+              {quotation.paymentTerms && (
+                <div>
+                  <strong className="text-[10px] font-mono uppercase text-amber-900 mr-1.5">
+                    Payment Terms:
+                  </strong>
+                  <span>{quotation.paymentTerms}</span>
+                </div>
+              )}
+              {quotation.deliveryTerms && (
+                <div>
+                  <strong className="text-[10px] font-mono uppercase text-amber-900 mr-1.5">
+                    Delivery Terms:
+                  </strong>
+                  <span>{quotation.deliveryTerms}</span>
+                </div>
+              )}
+              {quotation.notes && (
+                <div>
+                  <strong className="text-[10px] font-mono uppercase text-amber-900 mr-1.5">
+                    Notes:
+                  </strong>
+                  <span>{quotation.notes}</span>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -546,7 +647,7 @@ export function QuotationContextModal({
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#593622] hover:bg-[#402414] text-white text-xs font-bold transition cursor-pointer"
           >
             <ExternalLink size={13} />
-            Open CRM Quotations
+            Open in CRM Quotations
           </button>
         </div>
       </div>

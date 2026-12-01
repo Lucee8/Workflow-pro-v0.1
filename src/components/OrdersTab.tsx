@@ -15,6 +15,8 @@ import {
   normalizeStage,
 } from '../types';
 import { formatToDDMMYYYY } from '../utils';
+import { recordClientTelemetryActivity } from '../db/firebaseService';
+import { auth } from '../db/firebase';
 import {
   PIPELINE_STAGES,
   ALL_STAGES_FILTER,
@@ -278,6 +280,18 @@ export default function OrdersTab({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    if (currentUser && auth.currentUser) {
+      recordClientTelemetryActivity({
+        actor: currentUser,
+        module: 'orders',
+        action: 'EXPORT',
+        entityType: 'orders_csv',
+        entityId: subsetOnly ? 'selected_orders' : 'filtered_orders',
+        entityLabel: `Orders CSV (${targetOrders.length} rows)`,
+        summary: `Exported ${targetOrders.length} production order(s) to CSV`,
+        metadata: { count: targetOrders.length, subsetOnly },
+      }).catch(() => {});
+    }
   };
 
   const scrollPipeline = () => {

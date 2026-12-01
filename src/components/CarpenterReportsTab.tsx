@@ -7,6 +7,8 @@ import React from 'react';
 import { User, Order, normalizeStage } from '../types';
 import { AppState } from '../db/store';
 import { compareOrdersByArticleSerialDesc } from '../utils';
+import { recordClientTelemetryActivity } from '../db/firebaseService';
+import { auth } from '../db/firebase';
 import {
   Users,
   Clock,
@@ -428,9 +430,33 @@ export default function CarpenterReportsTab({ db, currentUser }: CarpenterReport
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    if (currentUser && auth.currentUser) {
+      recordClientTelemetryActivity({
+        actor: currentUser,
+        module: 'orders',
+        action: 'EXPORT',
+        entityType: 'carpenter_report_csv',
+        entityId: `range_${dateRange}`,
+        entityLabel: `Carpenter Workload CSV (${workerPerformanceData.length} staff)`,
+        summary: `Exported Carpenter Workload CSV report (${dateRange} range)`,
+        metadata: { count: workerPerformanceData.length, dateRange },
+      }).catch(() => {});
+    }
   };
 
   const handleExportPDF = () => {
+    if (currentUser && auth.currentUser) {
+      recordClientTelemetryActivity({
+        actor: currentUser,
+        module: 'orders',
+        action: 'EXPORT',
+        entityType: 'carpenter_report_pdf',
+        entityId: `range_${dateRange}`,
+        entityLabel: `Carpenter Workload PDF (${dateRange})`,
+        summary: `Printed/exported Carpenter Workload PDF report (${dateRange} range)`,
+        metadata: { dateRange },
+      }).catch(() => {});
+    }
     window.print();
   };
 

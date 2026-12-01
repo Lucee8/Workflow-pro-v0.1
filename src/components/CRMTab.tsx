@@ -16,6 +16,8 @@ import {
   generateArticleNumber
 } from '../db/store';
 import { compareOrdersByArticleSerialDesc, resolveQuotationCustomer, compareCRMCustomersDesc } from '../utils';
+import { recordClientTelemetryActivity } from '../db/firebaseService';
+import { auth } from '../db/firebase';
 import { 
   User, 
   CRMCustomer, 
@@ -168,6 +170,12 @@ interface CRMTabProps {
   onApproveQuotation?: (quote: CRMQuotation) => void;
   crmAction?: 'add-customer' | 'new-quotation' | 'invoiced-all' | 'invoiced-received' | 'invoiced-due' | null;
   onResetCrmAction?: () => void;
+  crmDeepLink?: {
+    quoteId: string;
+    mode?: 'quotation' | 'invoice';
+    nonce?: number;
+  } | null;
+  onResetCrmDeepLink?: () => void;
   onResequenceCRMCustomers?: () => { changesCount: number; idMapping: Record<string, string> };
   onViewOrder?: (orderId: string) => void;
 }
@@ -193,6 +201,8 @@ export default function CRMTab({
   onApproveQuotation,
   crmAction,
   onResetCrmAction,
+  crmDeepLink,
+  onResetCrmDeepLink,
   onResequenceCRMCustomers,
   onViewOrder,
 }: CRMTabProps) {
@@ -891,8 +901,8 @@ export default function CRMTab({
 
     if (time === null || isNaN(time)) return false;
 
-    if (startMs !== null && time < startMs) return false;
-    if (endMs !== null && time > endMs) return false;
+    if (startMs != null && time < startMs) return false;
+    if (endMs != null && time > endMs) return false;
     return true;
   };
 
@@ -945,6 +955,47 @@ export default function CRMTab({
       onResetCrmAction();
     }
   }, [crmAction, hasWriteAccess, onResetCrmAction]);
+
+  // React on direct quotation/invoice deep-links from Order Details
+  React.useEffect(() => {
+    if (!crmDeepLink) return;
+    setSelectedCustomerId(null);
+    setSubTab('quotations');
+    setQuoteStatusTab('all');
+    setQuoteAdvQuoteStatus('all');
+    setQuoteAdvInvoiceStatus('all');
+    setQuoteAdvProductionStatus('all');
+    setQuoteDatePreset('all');
+    setQuoteCustomStartDate('');
+    setQuoteCustomEndDate('');
+    setQuoteValidityFilter('all');
+    setQuoteAmountRange('all');
+    setQuoteCustomMinAmt('');
+    setQuoteCustomMaxAmt('');
+    setQuoteSearch(crmDeepLink.quoteId || '');
+    setQuotePage(1);
+
+    if (crmDeepLink.quoteId) {
+      const targetUpper = crmDeepLink.quoteId.trim().toUpperCase();
+      const matched = (db.crmQuotations || []).find(
+        (q) => (q.id || '').trim().toUpperCase() === targetUpper
+      );
+      if (matched) {
+        if (crmDeepLink.mode === 'invoice') {
+          setViewingEstimateQuote(matched);
+        } else if (hasWriteAccess) {
+          setEditingQuotation(matched);
+          setShowAddQuoteModal(true);
+        } else {
+          setViewingEstimateQuote(matched);
+        }
+      }
+    }
+
+    if (onResetCrmDeepLink) {
+      onResetCrmDeepLink();
+    }
+  }, [crmDeepLink, db.crmQuotations, hasWriteAccess, onResetCrmDeepLink]);
 
   // Initial customer selections
   React.useEffect(() => {
@@ -2438,6 +2489,18 @@ export default function CRMTab({
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+    if (currentUser && auth.currentUser) {
+      recordClientTelemetryActivity({
+        actor: currentUser,
+        module: 'crm',
+        action: 'EXPORT',
+        entityType: 'crm_customers_csv',
+        entityId: 'crm_customers',
+        entityLabel: `CRM Customers CSV (${filteredCustomersList.length} rows)`,
+        summary: `Exported ${filteredCustomersList.length} CRM customer record(s) to CSV`,
+        metadata: { count: filteredCustomersList.length },
+      }).catch(() => {});
+    }
   };
 
   // Quotations Management States (Zero preselection on initial load; restored from URL params across refresh)
@@ -2759,6 +2822,18 @@ export default function CRMTab({
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+    if (currentUser && auth.currentUser) {
+      recordClientTelemetryActivity({
+        actor: currentUser,
+        module: 'crm',
+        action: 'EXPORT',
+        entityType: 'crm_quotations_csv',
+        entityId: prefix,
+        entityLabel: `CRM Quotations CSV (${listToExport.length} rows)`,
+        summary: `Exported ${listToExport.length} CRM quotation record(s) to CSV`,
+        metadata: { count: listToExport.length, prefix },
+      }).catch(() => {});
+    }
   };
 
   const handleMarkQuotationSent = (quote: CRMQuotation) => {

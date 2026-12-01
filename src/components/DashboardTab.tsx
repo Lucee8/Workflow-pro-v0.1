@@ -59,8 +59,8 @@
 
     if (time === null || isNaN(time)) return false;
 
-    if (startMs !== null && time < startMs) return false;
-    if (endMs !== null && time > endMs) return false;
+    if (startMs != null && time < startMs) return false;
+    if (endMs != null && time > endMs) return false;
     return true;
   };
 
