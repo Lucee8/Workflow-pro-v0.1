@@ -31,6 +31,13 @@ import type { UploadTask } from 'firebase/storage';
 import { CNCProgramFiles } from './CNCProgramFiles';
 import { TimeWheelPicker } from './TimeWheelPicker';
 import { SearchableToolSelect } from './SearchableToolSelect';
+import { CNCDateFilterBar } from './CNCDateFilterBar';
+import {
+  CNCDashboardDatePreset,
+  computeCNCDashboardMetrics,
+  deduplicateCNCJobs,
+} from './cncDashboardDateFilter';
+import { getKolkataDateParts, getKolkataDateString } from './DateRangeFilter';
 import {
   CNC_MACHINES,
   CNC_MATERIAL_OPTIONS,
@@ -291,9 +298,12 @@ export default function CNCWorkshopTab({
   // Search & Filter States
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [cncDatePreset, setCncDatePreset] = useState<CNCDashboardDatePreset>('today');
+  const [cncCustomStart, setCncCustomStart] = useState<string>(() => getKolkataDateString());
+  const [cncCustomEnd, setCncCustomEnd] = useState<string>(() => getKolkataDateString());
   const [selectedMonth, setSelectedMonth] = useState<string>(() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const { year, month } = getKolkataDateParts();
+    return `${year}-${String(month).padStart(2, '0')}`;
   });
   const [reportOperatorFilter, setReportOperatorFilter] = useState<string>('all');
   const [reportDateFilter, setReportDateFilter] = useState<string>('');
@@ -635,23 +645,24 @@ export default function CNCWorkshopTab({
     });
   }, [orders, cncJobs]);
 
-  // Calculate high-level Workshop Metrics
+  // Calculate high-level Workshop Metrics (for Current Month Financial Progress & legacy references)
   const metrics = useMemo(() => {
-    const totalJobs = cncJobs.length;
-    const queuedJobs = cncJobs.filter(j => j.status === 'Queued' || j.status === 'Pending').length;
-    const inProgressJobs = cncJobs.filter(j => j.status === 'In Progress').length;
-    const completedJobs = cncJobs.filter(j => j.status === 'Completed').length;
+    const dedupedJobs = deduplicateCNCJobs(cncJobs);
+    const totalJobs = dedupedJobs.length;
+    const queuedJobs = dedupedJobs.filter((j: CNCJob) => j.status === 'Queued' || j.status === 'Pending').length;
+    const inProgressJobs = dedupedJobs.filter((j: CNCJob) => j.status === 'In Progress').length;
+    const completedJobs = dedupedJobs.filter((j: CNCJob) => j.status === 'Completed').length;
 
     // Filter current month for financial metrics
     const [yearStr, monthStr] = selectedMonth.split('-');
-    const currentMonthJobs = cncJobs.filter(j => {
+    const currentMonthJobs = dedupedJobs.filter((j: CNCJob) => {
       if (!j.job_date) return false;
       const [y, m] = j.job_date.split('-');
       return y === yearStr && m === monthStr;
     });
 
-    const monthRevenue = currentMonthJobs.reduce((sum, j) => sum + (Number(j.amount) || 0), 0);
-    const monthMachiningMinutes = currentMonthJobs.reduce((sum, j) => sum + (Number(j.run_time_minutes) || 0), 0);
+    const monthRevenue = currentMonthJobs.reduce((sum: number, j: CNCJob) => sum + (Number(j.amount) || 0), 0);
+    const monthMachiningMinutes = currentMonthJobs.reduce((sum: number, j: CNCJob) => sum + getJobRunningMinutes(j), 0);
     const monthMachiningHours = (monthMachiningMinutes / 60).toFixed(1);
 
     // Tool health alerts
@@ -779,9 +790,6 @@ export default function CNCWorkshopTab({
   // Today's Live Date & Real Job Metrics (strictly local calendar date, zero UTC drift)
   const todayDateObj = useMemo(() => new Date(), []);
   const todayStr = useMemo(() => getLocalDateYYYYMMDD(todayDateObj), [todayDateObj]);
-  const formattedToday = useMemo(() => {
-    return `${todayDateObj.getDate()} ${todayDateObj.toLocaleString('default', { month: 'short' })}`;
-  }, [todayDateObj]);
 
   // Live multi-session Machine Running Time calculation for Record/Edit modal
   const liveSessionsEvaluation = useMemo(
@@ -836,34 +844,144 @@ export default function CNCWorkshopTab({
     [reportFilteredJobs]
   );
 
-  const todayJobs = useMemo(() => {
-    return cncJobs.filter(j => j.job_date === todayStr);
-  }, [cncJobs, todayStr]);
+  // Date-filtered CNC Dashboard Metrics (Asia/Kolkata, deduplicated, per-metric timestamps)
+  const dashboardMetrics = useMemo(
+    () =>
+      computeCNCDashboardMetrics({
+        cncJobs,
+        pendingQueueOrders,
+        cncTools,
+        preset: cncDatePreset,
+        customStart: cncCustomStart,
+        customEnd: cncCustomEnd,
+        costConfig,
+      }),
+    [cncJobs, pendingQueueOrders, cncTools, cncDatePreset, cncCustomStart, cncCustomEnd, costConfig]
+  );
 
-  const todayCompletedJobs = useMemo(() => {
-    return todayJobs.filter(j => j.status === 'Completed');
-  }, [todayJobs]);
+  const handleApplyCNCDateFilter = (
+    nextPreset: CNCDashboardDatePreset,
+    nextStart?: string,
+    nextEnd?: string
+  ) => {
+    setCncDatePreset(nextPreset);
+    if (nextPreset === 'custom' && nextStart && nextEnd) {
+      setCncCustomStart(nextStart);
+      setCncCustomEnd(nextEnd);
+    }
+  };
 
-  const todayInProgressJobs = useMemo(() => {
-    return todayJobs.filter(j => j.status === 'In Progress');
-  }, [todayJobs]);
-
-  const todayQueuedJobs = useMemo(() => {
-    return todayJobs.filter(j => j.status === 'Queued' || j.status === 'Pending');
-  }, [todayJobs]);
-
-  const todayRevenue = useMemo(() => {
-    return todayCompletedJobs.reduce((sum, j) => sum + (Number(j.amount) || 0), 0);
-  }, [todayCompletedJobs]);
-
-  const todayNetSurplus = todayRevenue - dailyBreakEven;
-  const isTodaySurplus = todayNetSurplus >= 0;
-  const todayTargetAchievementPct = dailyBreakEven > 0 ? (todayRevenue / dailyBreakEven) * 100 : 0;
-  const todaySurplusPct = dailyBreakEven > 0 ? ((todayRevenue - dailyBreakEven) / dailyBreakEven) * 100 : 0;
+  const dashboardSectionLabels = useMemo(() => {
+    switch (cncDatePreset) {
+      case 'today':
+        return {
+          revenueTitle: "Today's Revenue",
+          jobsTitle: 'Active Daily Jobs',
+          netStatusTitle: "Today's Net Status",
+          summaryTitle: "Today's Performance Summary",
+          billedSubtitle: 'Billed today',
+          netCardLabel: 'Net Day Surplus',
+          overviewCompletedTag: 'Today',
+          machiningSubtitle: 'Logged today',
+          milestoneLabel: 'Daily Target Milestones Progress',
+          targetReachedPrefix: 'Daily break-even reached',
+        };
+      case 'yesterday':
+        return {
+          revenueTitle: "Yesterday's Revenue",
+          jobsTitle: "Yesterday's Jobs",
+          netStatusTitle: "Yesterday's Net Status",
+          summaryTitle: "Yesterday's Performance Summary",
+          billedSubtitle: 'Billed yesterday',
+          netCardLabel: 'Net Day Surplus',
+          overviewCompletedTag: 'Yesterday',
+          machiningSubtitle: 'Logged yesterday',
+          milestoneLabel: 'Daily Target Milestones Progress',
+          targetReachedPrefix: 'Daily break-even reached',
+        };
+      case '7days':
+        return {
+          revenueTitle: '7 Days Revenue',
+          jobsTitle: '7 Days Jobs',
+          netStatusTitle: '7 Days Net Status',
+          summaryTitle: '7 Days Performance Summary',
+          billedSubtitle: 'Billed in 7 days',
+          netCardLabel: 'Net Period Surplus',
+          overviewCompletedTag: '7 Days',
+          machiningSubtitle: 'Logged in 7 days',
+          milestoneLabel: 'Period Target Milestones Progress',
+          targetReachedPrefix: 'Period break-even reached',
+        };
+      case '30days':
+        return {
+          revenueTitle: '30 Days Revenue',
+          jobsTitle: '30 Days Jobs',
+          netStatusTitle: '30 Days Net Status',
+          summaryTitle: '30 Days Performance Summary',
+          billedSubtitle: 'Billed in 30 days',
+          netCardLabel: 'Net Period Surplus',
+          overviewCompletedTag: '30 Days',
+          machiningSubtitle: 'Logged in 30 days',
+          milestoneLabel: 'Period Target Milestones Progress',
+          targetReachedPrefix: 'Period break-even reached',
+        };
+      case 'currentmonth':
+        return {
+          revenueTitle: 'Current Month Revenue',
+          jobsTitle: 'Monthly Jobs',
+          netStatusTitle: 'Current Month Net Status',
+          summaryTitle: 'Current Month Performance Summary',
+          billedSubtitle: 'Billed this month',
+          netCardLabel: 'Net Period Surplus',
+          overviewCompletedTag: 'This Month',
+          machiningSubtitle: 'Logged this month',
+          milestoneLabel: 'Period Target Milestones Progress',
+          targetReachedPrefix: 'Period break-even reached',
+        };
+      case 'lastmonth':
+        return {
+          revenueTitle: 'Last Month Revenue',
+          jobsTitle: 'Last Month Jobs',
+          netStatusTitle: 'Last Month Net Status',
+          summaryTitle: 'Last Month Performance Summary',
+          billedSubtitle: 'Billed last month',
+          netCardLabel: 'Net Month Surplus',
+          overviewCompletedTag: 'Last Month',
+          machiningSubtitle: 'Logged last month',
+          milestoneLabel: 'Monthly Target Milestones Progress',
+          targetReachedPrefix: 'Monthly break-even reached',
+        };
+      case 'all':
+        return {
+          revenueTitle: 'All-Time Revenue',
+          jobsTitle: 'All-Time Jobs',
+          netStatusTitle: 'All-Time Net Status',
+          summaryTitle: 'All-Time Performance Summary',
+          billedSubtitle: 'All-time billed',
+          netCardLabel: 'Net Cumulative Surplus',
+          overviewCompletedTag: 'All Time',
+          machiningSubtitle: 'All-time logged',
+          milestoneLabel: 'Period Target Milestones Progress',
+          targetReachedPrefix: 'Period break-even reached',
+        };
+      default:
+        return {
+          revenueTitle: 'Custom Range Revenue',
+          jobsTitle: 'Range Jobs',
+          netStatusTitle: 'Range Net Status',
+          summaryTitle: 'Range Performance Summary',
+          billedSubtitle: 'Billed in range',
+          netCardLabel: 'Net Period Surplus',
+          overviewCompletedTag: 'Custom',
+          machiningSubtitle: 'Logged in range',
+          milestoneLabel: 'Period Target Milestones Progress',
+          targetReachedPrefix: 'Period break-even reached',
+        };
+    }
+  }, [cncDatePreset]);
 
   // Month-to-date Calculations
   const currentMonthName = useMemo(() => todayDateObj.toLocaleString('default', { month: 'long' }), [todayDateObj]);
-  const currentMonthAbbr = useMemo(() => todayDateObj.toLocaleString('default', { month: 'short' }), [todayDateObj]);
 
   const monthCompletedJobs = useMemo(() => {
     const [yearStr, monthStr] = selectedMonth.split('-');
@@ -2388,7 +2506,7 @@ export default function CNCWorkshopTab({
             <div className="bg-white p-4 rounded-2xl border border-stone-200/80 shadow-xs flex flex-col justify-between">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider">
-                  Today's Revenue
+                  {dashboardSectionLabels.revenueTitle}
                 </span>
                 <div className="w-7 h-7 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-100 flex items-center justify-center">
                   <IndianRupee size={15} />
@@ -2397,19 +2515,21 @@ export default function CNCWorkshopTab({
               <div className="my-2">
                 <div className="flex items-baseline gap-2 flex-wrap">
                   <span className="text-2xl sm:text-3xl font-black text-slate-900 font-display tracking-tight">
-                    ₹{todayRevenue.toLocaleString('en-IN')}
+                    ₹{dashboardMetrics.revenueEarned.toLocaleString('en-IN')}
                   </span>
                   <span className={`text-[10px] sm:text-[11px] font-extrabold px-2 py-0.5 rounded-md ${
-                    isTodaySurplus
+                    dashboardMetrics.isSurplus
                       ? 'bg-emerald-100 text-emerald-800'
                       : 'bg-rose-100 text-rose-800'
                   }`}>
-                    {isTodaySurplus ? `+${Math.abs(todaySurplusPct).toFixed(1)}% surplus` : `-${Math.abs(todaySurplusPct).toFixed(1)}% shortfall`}
+                    {dashboardMetrics.isSurplus
+                      ? `+${Math.abs(dashboardMetrics.surplusPct).toFixed(1)}% surplus`
+                      : `-${Math.abs(dashboardMetrics.surplusPct).toFixed(1)}% shortfall`}
                   </span>
                 </div>
               </div>
               <div className="text-[11px] text-slate-500 font-medium">
-                vs ₹{Math.round(dailyBreakEven).toLocaleString('en-IN')} break-even target
+                vs ₹{Math.round(dashboardMetrics.periodBreakEvenTarget).toLocaleString('en-IN')} break-even target
               </div>
             </div>
 
@@ -2426,24 +2546,28 @@ export default function CNCWorkshopTab({
               <div className="my-2">
                 <div className="flex items-baseline gap-2 flex-wrap">
                   <span className="text-2xl sm:text-3xl font-black text-slate-900 font-display tracking-tight">
-                    {todayTargetAchievementPct.toFixed(1)}%
+                    {dashboardMetrics.targetAchievementPct.toFixed(1)}%
                   </span>
                   <span className={`text-[10px] sm:text-[11px] font-extrabold px-2 py-0.5 rounded-md ${
-                    todayTargetAchievementPct >= 100
+                    dashboardMetrics.targetAchievementPct >= 100
                       ? 'bg-emerald-100 text-emerald-800'
-                      : todayTargetAchievementPct >= 80
+                      : dashboardMetrics.targetAchievementPct >= 80
                       ? 'bg-teal-100 text-teal-800'
                       : 'bg-amber-100 text-amber-800'
                   }`}>
-                    {todayTargetAchievementPct >= 100 ? 'Exceeded' : todayTargetAchievementPct >= 80 ? 'On Track' : 'In Progress'}
+                    {dashboardMetrics.targetAchievementPct >= 100
+                      ? 'Exceeded'
+                      : dashboardMetrics.targetAchievementPct >= 80
+                      ? 'On Track'
+                      : 'In Progress'}
                   </span>
                 </div>
               </div>
               <div className="text-[11px] font-medium text-slate-500">
-                {todayTargetAchievementPct >= 100 ? (
-                  <span className="text-emerald-700 font-bold">✓ Daily break-even reached</span>
+                {dashboardMetrics.targetAchievementPct >= 100 ? (
+                  <span className="text-emerald-700 font-bold">✓ {dashboardSectionLabels.targetReachedPrefix}</span>
                 ) : (
-                  <span>₹{Math.max(0, Math.round(dailyBreakEven - todayRevenue)).toLocaleString('en-IN')} to break-even</span>
+                  <span>₹{dashboardMetrics.toBreakEvenAmount.toLocaleString('en-IN')} to break-even</span>
                 )}
               </div>
             </div>
@@ -2452,7 +2576,7 @@ export default function CNCWorkshopTab({
             <div className="bg-white p-4 rounded-2xl border border-stone-200/80 shadow-xs flex flex-col justify-between">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider">
-                  Active Daily Jobs
+                  {dashboardSectionLabels.jobsTitle}
                 </span>
                 <div className="w-7 h-7 rounded-xl bg-amber-50 text-amber-700 border border-amber-100 flex items-center justify-center">
                   <Box size={15} />
@@ -2461,7 +2585,7 @@ export default function CNCWorkshopTab({
               <div className="my-2">
                 <div className="flex items-baseline gap-1.5">
                   <span className="text-2xl sm:text-3xl font-black text-slate-900 font-display tracking-tight">
-                    {todayCompletedJobs.length}
+                    {dashboardMetrics.completedJobsCount}
                   </span>
                   <span className="text-xs sm:text-sm font-bold text-slate-500">completed</span>
                 </div>
@@ -2469,10 +2593,10 @@ export default function CNCWorkshopTab({
               <div className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap">
                 <span className="flex items-center gap-1 text-emerald-700 font-semibold">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  {todayInProgressJobs.length} in progress
+                  {dashboardMetrics.inProgressJobsCount} in progress
                 </span>
                 <span>•</span>
-                <span className="text-slate-500">{todayQueuedJobs.length} queued</span>
+                <span className="text-slate-500">{dashboardMetrics.queuedJobsCount} queued</span>
               </div>
             </div>
 
@@ -2480,35 +2604,44 @@ export default function CNCWorkshopTab({
             <div className="bg-white p-4 rounded-2xl border border-stone-200/80 shadow-xs flex flex-col justify-between">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider">
-                  Today's Net Status
+                  {dashboardSectionLabels.netStatusTitle}
                 </span>
                 <div className={`w-7 h-7 rounded-xl flex items-center justify-center ${
-                  isTodaySurplus
+                  dashboardMetrics.isSurplus
                     ? 'bg-emerald-50 text-emerald-700 border border-emerald-100'
                     : 'bg-rose-50 text-rose-700 border border-rose-100'
                 }`}>
-                  {isTodaySurplus ? <TrendingUp size={15} /> : <TrendingDown size={15} />}
+                  {dashboardMetrics.isSurplus ? <TrendingUp size={15} /> : <TrendingDown size={15} />}
                 </div>
               </div>
               <div className="my-2">
                 <div className="flex items-baseline gap-2 flex-wrap">
                   <span className={`text-2xl sm:text-3xl font-black font-display tracking-tight ${
-                    isTodaySurplus ? 'text-emerald-700' : 'text-rose-700'
+                    dashboardMetrics.isSurplus ? 'text-emerald-700' : 'text-rose-700'
                   }`}>
-                    {isTodaySurplus ? '+' : '-'}₹{Math.abs(Math.round(todayNetSurplus)).toLocaleString('en-IN')}
+                    {dashboardMetrics.isSurplus ? '+' : '-'}₹{Math.abs(Math.round(dashboardMetrics.netSurplus)).toLocaleString('en-IN')}
                   </span>
                   <span className={`text-[10px] sm:text-[11px] font-extrabold px-2 py-0.5 rounded-md ${
-                    isTodaySurplus ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
+                    dashboardMetrics.isSurplus ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
                   }`}>
-                    {isTodaySurplus ? 'SURPLUS' : 'SHORTFALL'}
+                    {dashboardMetrics.isSurplus ? 'SURPLUS' : 'SHORTFALL'}
                   </span>
                 </div>
               </div>
               <div className="text-[11px] text-slate-500 font-medium">
-                {isTodaySurplus ? 'Exceeded' : 'Short of'} break-even (₹{Math.round(dailyBreakEven).toLocaleString('en-IN')})
+                {dashboardMetrics.isSurplus ? 'Exceeded' : 'Short of'} break-even (₹{Math.round(dashboardMetrics.periodBreakEvenTarget).toLocaleString('en-IN')})
               </div>
             </div>
           </div>
+
+          {/* Date Filter Bar (Directly below 4 KPI cards, above Performance Summary & CNC Production Overview) */}
+          <CNCDateFilterBar
+            preset={cncDatePreset}
+            customStartDate={cncCustomStart}
+            customEndDate={cncCustomEnd}
+            activeRangeLabel={dashboardMetrics.bounds.displayLabel}
+            onApplyFilter={handleApplyCNCDateFilter}
+          />
 
           {/* Performance & Structure Grid (Desktop 2-col, Mobile expandable accordions) */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 sm:gap-4 lg:gap-6">
@@ -2522,7 +2655,7 @@ export default function CNCWorkshopTab({
                 aria-expanded={expandedDashboardSections.performance}
               >
                 <span className="text-sm font-bold text-slate-900 tracking-tight">
-                  Today's Performance Summary
+                  {dashboardSectionLabels.summaryTitle}
                 </span>
                 <span className="text-slate-400 shrink-0 ml-2">
                   {expandedDashboardSections.performance ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
@@ -2535,26 +2668,26 @@ export default function CNCWorkshopTab({
                 <div className="hidden md:flex items-start justify-between gap-2">
                   <div>
                     <h2 className="text-base font-bold text-slate-900 tracking-tight">
-                      Today's Performance Summary
+                      {dashboardSectionLabels.summaryTitle}
                     </h2>
                     <p className="text-xs text-slate-500 font-medium">
-                      Real-time daily milling billing against fixed overhead targets
+                      Real-time milling billing against fixed overhead targets
                     </p>
                   </div>
                   <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-teal-50 text-[#115e59] border border-teal-200 shrink-0 flex items-center gap-1.5">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#115e59]" />
-                    Today • {formattedToday}
+                    {dashboardMetrics.bounds.compactBadgeLabel}
                   </span>
                 </div>
 
                 {/* Mobile Sub-header (when expanded) */}
                 <div className="flex md:hidden items-center justify-between gap-2 pt-3">
                   <p className="text-xs text-slate-500 font-medium leading-tight">
-                    Real-time daily milling billing against fixed overhead targets
+                    Real-time milling billing against fixed overhead targets
                   </p>
                   <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-teal-50 text-[#115e59] border border-teal-200 shrink-0 flex items-center gap-1">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#115e59]" />
-                    {formattedToday}
+                    {dashboardMetrics.bounds.compactBadgeLabel}
                   </span>
                 </div>
 
@@ -2563,86 +2696,92 @@ export default function CNCWorkshopTab({
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
                     <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Jobs Completed</div>
                     <div className="text-lg sm:text-xl font-black text-slate-900 mt-1 font-display">
-                      {todayCompletedJobs.length}
+                      {dashboardMetrics.completedJobsCount}
                     </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">({todayInProgressJobs.length} active)</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">({dashboardMetrics.inProgressJobsCount} active)</div>
                   </div>
 
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
                     <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Revenue Earned</div>
                     <div className="text-lg sm:text-xl font-black text-slate-900 mt-1 font-display">
-                      ₹{todayRevenue.toLocaleString('en-IN')}
+                      ₹{dashboardMetrics.revenueEarned.toLocaleString('en-IN')}
                     </div>
-                    <div className="text-[10px] text-emerald-700 font-semibold mt-0.5">Billed today</div>
+                    <div className="text-[10px] text-emerald-700 font-semibold mt-0.5">{dashboardSectionLabels.billedSubtitle}</div>
                   </div>
 
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
                     <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Target (Break-even)</div>
                     <div className="text-lg sm:text-xl font-black text-slate-900 mt-1 font-display">
-                      ₹{Math.round(dailyBreakEven).toLocaleString('en-IN')}
+                      ₹{Math.round(dashboardMetrics.periodBreakEvenTarget).toLocaleString('en-IN')}
                     </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">Daily base</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      {cncDatePreset === 'today' || cncDatePreset === 'yesterday'
+                        ? 'Daily base'
+                        : cncDatePreset === 'lastmonth'
+                        ? 'Monthly base'
+                        : `${dashboardMetrics.effectiveTargetDays}d base`}
+                    </div>
                   </div>
 
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
                     <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Rec. Target (+20%)</div>
                     <div className="text-lg sm:text-xl font-black text-slate-900 mt-1 font-display">
-                      ₹{Math.round(recommendedDailyTarget).toLocaleString('en-IN')}
+                      ₹{Math.round(dashboardMetrics.periodRecommendedTarget).toLocaleString('en-IN')}
                     </div>
                     <div className="text-[10px] text-teal-800 font-semibold mt-0.5">Profit margin</div>
                   </div>
 
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
-                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Net Day Surplus</div>
+                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">{dashboardSectionLabels.netCardLabel}</div>
                     <div className={`text-lg sm:text-xl font-black mt-1 font-display ${
-                      isTodaySurplus ? 'text-emerald-700' : 'text-rose-700'
+                      dashboardMetrics.isSurplus ? 'text-emerald-700' : 'text-rose-700'
                     }`}>
-                      {isTodaySurplus ? '+' : '-'}₹{Math.abs(Math.round(todayNetSurplus)).toLocaleString('en-IN')}
+                      {dashboardMetrics.isSurplus ? '+' : '-'}₹{Math.abs(Math.round(dashboardMetrics.netSurplus)).toLocaleString('en-IN')}
                     </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">{isTodaySurplus ? 'Profit margin' : 'Shortfall'}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">{dashboardMetrics.isSurplus ? 'Profit margin' : 'Shortfall'}</div>
                   </div>
 
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
                     <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">% Target Achieved</div>
                     <div className={`text-lg sm:text-xl font-black mt-1 font-display ${
-                      todayTargetAchievementPct >= 100 ? 'text-emerald-700' : 'text-slate-900'
+                      dashboardMetrics.targetAchievementPct >= 100 ? 'text-emerald-700' : 'text-slate-900'
                     }`}>
-                      {todayTargetAchievementPct.toFixed(1)}%
+                      {dashboardMetrics.targetAchievementPct.toFixed(1)}%
                     </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">{todayTargetAchievementPct >= 100 ? 'Goal passed' : 'In progress'}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">{dashboardMetrics.targetAchievementPct >= 100 ? 'Goal passed' : 'In progress'}</div>
                   </div>
                 </div>
 
-                {/* Daily Target Milestones Progress */}
+                {/* Daily / Period Target Milestones Progress */}
                 <div className="space-y-2 pt-1 border-t border-stone-100">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold text-slate-800">Daily Target Milestones Progress</span>
-                    <span className="font-bold text-emerald-700">{todayTargetAchievementPct.toFixed(1)}% of Base Target</span>
+                    <span className="font-bold text-slate-800">{dashboardSectionLabels.milestoneLabel}</span>
+                    <span className="font-bold text-emerald-700">{dashboardMetrics.targetAchievementPct.toFixed(1)}% of Base Target</span>
                   </div>
                   <div className="w-full h-2.5 bg-stone-100 rounded-full overflow-hidden">
                     <div 
                       className="h-full bg-[#115e59] rounded-full transition-all duration-300"
-                      style={{ width: `${Math.min(100, Math.max(0, todayTargetAchievementPct))}%` }}
+                      style={{ width: `${Math.min(100, Math.max(0, dashboardMetrics.targetAchievementPct))}%` }}
                     />
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                     <div className={`p-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border ${
-                      todayRevenue >= dailyBreakEven
+                      dashboardMetrics.revenueEarned >= dashboardMetrics.periodBreakEvenTarget
                         ? 'bg-emerald-50/80 border-emerald-200 text-emerald-800'
                         : 'bg-slate-50 border-slate-200 text-slate-500'
                     }`}>
-                      <CheckCircle2 size={14} className={todayRevenue >= dailyBreakEven ? 'text-emerald-600' : 'text-slate-400'} />
-                      <span>Break-even target (₹{Math.round(dailyBreakEven).toLocaleString('en-IN')}) {todayRevenue >= dailyBreakEven ? 'passed' : 'pending'}</span>
+                      <CheckCircle2 size={14} className={dashboardMetrics.revenueEarned >= dashboardMetrics.periodBreakEvenTarget ? 'text-emerald-600' : 'text-slate-400'} />
+                      <span>Break-even target (₹{Math.round(dashboardMetrics.periodBreakEvenTarget).toLocaleString('en-IN')}) {dashboardMetrics.revenueEarned >= dashboardMetrics.periodBreakEvenTarget ? 'passed' : 'pending'}</span>
                     </div>
 
                     <div className={`p-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border ${
-                      todayRevenue >= recommendedDailyTarget
+                      dashboardMetrics.revenueEarned >= dashboardMetrics.periodRecommendedTarget
                         ? 'bg-teal-50/80 border-teal-200 text-teal-800'
                         : 'bg-slate-50 border-slate-200 text-slate-500'
                     }`}>
-                      <CheckCircle2 size={14} className={todayRevenue >= recommendedDailyTarget ? 'text-[#115e59]' : 'text-slate-400'} />
-                      <span>Recommended target (₹{Math.round(recommendedDailyTarget).toLocaleString('en-IN')}) {todayRevenue >= recommendedDailyTarget ? 'passed!' : 'pending'}</span>
+                      <CheckCircle2 size={14} className={dashboardMetrics.revenueEarned >= dashboardMetrics.periodRecommendedTarget ? 'text-[#115e59]' : 'text-slate-400'} />
+                      <span>Recommended target (₹{Math.round(dashboardMetrics.periodRecommendedTarget).toLocaleString('en-IN')}) {dashboardMetrics.revenueEarned >= dashboardMetrics.periodRecommendedTarget ? 'passed!' : 'pending'}</span>
                     </div>
                   </div>
                 </div>
@@ -2654,131 +2793,116 @@ export default function CNCWorkshopTab({
               </div>
             </div>
 
-            {/* 2. Workshop Cost Structure */}
+            {/* 2. CNC Production Overview */}
             <div className="order-2 lg:order-2 bg-white rounded-2xl border border-stone-200/80 shadow-xs overflow-hidden">
               {/* Mobile Accordion Header Button (< md) */}
               <button
                 type="button"
-                onClick={() => toggleDashboardSection('costStructure')}
+                onClick={() => toggleDashboardSection('productionOverview')}
                 className="w-full p-4 md:hidden flex items-center justify-between text-left cursor-pointer transition select-none hover:bg-stone-50/70"
-                aria-expanded={expandedDashboardSections.costStructure}
+                aria-expanded={expandedDashboardSections.productionOverview}
               >
                 <span className="text-sm font-bold text-slate-900 tracking-tight">
-                  Workshop Cost Structure
+                  CNC Production Overview
                 </span>
                 <span className="text-slate-400 shrink-0 ml-2">
-                  {expandedDashboardSections.costStructure ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+                  {expandedDashboardSections.productionOverview ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
                 </span>
               </button>
 
               {/* Full Section Content: Always visible on desktop/tablet (md:block), expandable on mobile */}
-              <div className={`${expandedDashboardSections.costStructure ? 'block' : 'hidden'} md:block p-4 md:p-5 pt-0 md:pt-5 space-y-4 border-t md:border-t-0 border-stone-100 transition-all duration-200`}>
+              <div className={`${expandedDashboardSections.productionOverview ? 'block' : 'hidden'} md:block p-4 md:p-5 pt-0 md:pt-5 space-y-4 border-t md:border-t-0 border-stone-100 transition-all duration-200`}>
                 {/* Desktop Header */}
                 <div className="hidden md:flex items-start justify-between gap-2">
                   <div>
                     <h2 className="text-base font-bold text-slate-900 tracking-tight">
-                      Workshop Cost Structure
+                      CNC Production Overview
                     </h2>
                     <p className="text-xs text-slate-500 font-medium">
-                      Fixed administrative operational parameters
+                      Spindle telemetry & cutting operational load
                     </p>
                   </div>
-
-                  {isAdmin ? (
-                    <button
-                      onClick={() => {
-                        setTempCostConfig(costConfig);
-                        setIsCostModalOpen(true);
-                      }}
-                      className="px-2.5 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold rounded-lg border border-stone-200 flex items-center gap-1.5 transition cursor-pointer"
-                    >
-                      <Sliders size={12} />
-                      <span>Edit Parameters</span>
-                    </button>
-                  ) : (
-                    <span className="px-2.5 py-1 bg-stone-100 text-stone-600 text-xs font-semibold rounded-lg border border-stone-200 flex items-center gap-1">
-                      <Lock size={12} />
-                      <span>Admin Fixed</span>
-                    </span>
-                  )}
+                  <button
+                    onClick={() => setActiveSubTab('queue')}
+                    className="text-xs font-bold text-[#115e59] hover:text-[#0f4c4a] flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <span>Queue Details</span>
+                    <ArrowRight size={13} />
+                  </button>
                 </div>
 
                 {/* Mobile Sub-header (when expanded) */}
                 <div className="flex md:hidden items-center justify-between gap-2 pt-3">
                   <p className="text-xs text-slate-500 font-medium leading-tight">
-                    Fixed administrative operational parameters
+                    Spindle telemetry & cutting operational load
                   </p>
-                  {isAdmin ? (
-                    <button
-                      onClick={() => {
-                        setTempCostConfig(costConfig);
-                        setIsCostModalOpen(true);
-                      }}
-                      className="px-2.5 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold rounded-lg border border-stone-200 flex items-center gap-1.5 transition cursor-pointer shrink-0"
-                    >
-                      <Sliders size={12} />
-                      <span>Edit</span>
-                    </button>
-                  ) : (
-                    <span className="px-2 py-0.5 bg-stone-100 text-stone-600 text-[11px] font-semibold rounded-lg border border-stone-200 flex items-center gap-1 shrink-0">
-                      <Lock size={11} />
-                      <span>Fixed</span>
-                    </span>
-                  )}
+                  <button
+                    onClick={() => setActiveSubTab('queue')}
+                    className="text-xs font-bold text-[#115e59] hover:text-[#0f4c4a] flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <span>Queue Details</span>
+                    <ArrowRight size={13} />
+                  </button>
                 </div>
 
-                {/* List of cost parameters */}
-                <div className="space-y-2 text-xs">
-                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
-                    <span className="text-slate-600 font-medium">Loan EMI:</span>
-                    <span className="font-bold text-slate-900">₹{costConfig.loanEmi.toLocaleString('en-IN')}</span>
+                {/* 4 Cards (2x2 Grid) */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                      <span className="w-2 h-2 rounded-full bg-amber-500" />
+                      <span>Active Queue</span>
+                    </div>
+                    <div className="text-2xl font-black text-slate-900 mt-1 font-display">
+                      {dashboardMetrics.activeQueueCount} <span className="text-xs text-slate-500 font-normal">jobs</span>
+                    </div>
+                    <div className="text-[11px] text-amber-800 font-medium mt-0.5">
+                      {dashboardMetrics.inProgressJobsCount} currently carving
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
-                    <span className="text-slate-600 font-medium">Worker 1 Salary:</span>
-                    <span className="font-bold text-slate-900">₹{costConfig.worker1Salary.toLocaleString('en-IN')}</span>
-                  </div>
-                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
-                    <span className="text-slate-600 font-medium">Worker 2 Salary:</span>
-                    <span className="font-bold text-slate-900">₹{costConfig.worker2Salary.toLocaleString('en-IN')}</span>
-                  </div>
-                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
-                    <span className="text-slate-600 font-medium">Tools & Consumables:</span>
-                    <span className="font-bold text-slate-900">₹{costConfig.toolsConsumables.toLocaleString('en-IN')}</span>
-                  </div>
-                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
-                    <span className="text-slate-600 font-medium">Electricity & Misc:</span>
-                    <span className="font-bold text-slate-900">₹{costConfig.electricityMisc.toLocaleString('en-IN')}</span>
-                  </div>
-                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
-                    <span className="text-slate-600 font-medium">Working Days / Month:</span>
-                    <span className="font-bold text-slate-900">{costConfig.workingDays} Days</span>
-                  </div>
-                </div>
 
-                {/* Calculated Summary Box */}
-                <div className="p-3.5 bg-slate-50/80 rounded-xl border border-slate-200/70 space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold text-slate-700">Monthly Cost Target:</span>
-                    <span className="text-base font-black text-slate-900 font-display">
-                      ₹{monthlyCostTarget.toLocaleString('en-IN')}
-                    </span>
+                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                      <span>Completed ({dashboardSectionLabels.overviewCompletedTag})</span>
+                    </div>
+                    <div className="text-2xl font-black text-slate-900 mt-1 font-display">
+                      {dashboardMetrics.completedJobsCount}
+                    </div>
+                    <div className="text-[11px] text-emerald-700 font-medium mt-0.5">
+                      {dashboardMetrics.qaPassRatePct}% QA pass rate
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-slate-600">Daily Break-even:</span>
-                    <span className="font-bold text-slate-800">
-                      ₹{Math.round(dailyBreakEven).toLocaleString('en-IN')} / day
-                    </span>
+
+                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                      <Clock size={13} className="text-teal-600" />
+                      <span>Machining Hours</span>
+                    </div>
+                    <div className="text-2xl font-black text-slate-900 mt-1 font-display">
+                      {dashboardMetrics.machiningHours} <span className="text-xs text-slate-500 font-normal">hrs</span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 font-medium mt-0.5">
+                      {dashboardSectionLabels.machiningSubtitle}
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-slate-600">Recommended Target (+20%):</span>
-                    <span className="font-black text-emerald-700">
-                      ₹{Math.round(recommendedDailyTarget).toLocaleString('en-IN')} / day
-                    </span>
+
+                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                      <AlertTriangle size={13} className={dashboardMetrics.toolsNeedingAttentionCount > 0 ? 'text-rose-500' : 'text-emerald-600'} />
+                      <span>Tool Health</span>
+                    </div>
+                    <div className="text-2xl font-black text-slate-900 mt-1 font-display">
+                      {dashboardMetrics.toolsNeedingAttentionCount} <span className="text-xs text-slate-500 font-normal">Alert{dashboardMetrics.toolsNeedingAttentionCount !== 1 ? 's' : ''}</span>
+                    </div>
+                    <div className="text-[11px] font-medium mt-0.5 truncate text-slate-500">
+                      {dashboardMetrics.toolsNeedingAttentionCount > 0 ? 'Bit wear threshold reached' : 'All tools within safe tolerances'}
+                    </div>
                   </div>
                 </div>
 
-                <div className="text-[11px] italic text-slate-400">
-                  *Locked by Admin. Automatically syncs to daily logs & monthly projections.*
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] text-slate-500 pt-1 border-t border-stone-100">
+                  <span>Fleet Efficiency: {((Math.max(1, dashboardMetrics.inProgressJobsCount) / DEFAULT_MACHINES.length) * 100).toFixed(1)}% operational</span>
+                  <span className="font-semibold text-emerald-700">All dust collectors active</span>
                 </div>
               </div>
             </div>
@@ -2905,116 +3029,131 @@ export default function CNCWorkshopTab({
               </div>
             </div>
 
-            {/* 4. CNC Production Overview */}
+            {/* 4. Workshop Cost Structure */}
             <div className="order-4 lg:order-4 bg-white rounded-2xl border border-stone-200/80 shadow-xs overflow-hidden">
               {/* Mobile Accordion Header Button (< md) */}
               <button
                 type="button"
-                onClick={() => toggleDashboardSection('productionOverview')}
+                onClick={() => toggleDashboardSection('costStructure')}
                 className="w-full p-4 md:hidden flex items-center justify-between text-left cursor-pointer transition select-none hover:bg-stone-50/70"
-                aria-expanded={expandedDashboardSections.productionOverview}
+                aria-expanded={expandedDashboardSections.costStructure}
               >
                 <span className="text-sm font-bold text-slate-900 tracking-tight">
-                  CNC Production Overview
+                  Workshop Cost Structure
                 </span>
                 <span className="text-slate-400 shrink-0 ml-2">
-                  {expandedDashboardSections.productionOverview ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+                  {expandedDashboardSections.costStructure ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
                 </span>
               </button>
 
               {/* Full Section Content: Always visible on desktop/tablet (md:block), expandable on mobile */}
-              <div className={`${expandedDashboardSections.productionOverview ? 'block' : 'hidden'} md:block p-4 md:p-5 pt-0 md:pt-5 space-y-4 border-t md:border-t-0 border-stone-100 transition-all duration-200`}>
+              <div className={`${expandedDashboardSections.costStructure ? 'block' : 'hidden'} md:block p-4 md:p-5 pt-0 md:pt-5 space-y-4 border-t md:border-t-0 border-stone-100 transition-all duration-200`}>
                 {/* Desktop Header */}
                 <div className="hidden md:flex items-start justify-between gap-2">
                   <div>
                     <h2 className="text-base font-bold text-slate-900 tracking-tight">
-                      CNC Production Overview
+                      Workshop Cost Structure
                     </h2>
                     <p className="text-xs text-slate-500 font-medium">
-                      Spindle telemetry & cutting operational load
+                      Fixed administrative operational parameters
                     </p>
                   </div>
-                  <button
-                    onClick={() => setActiveSubTab('queue')}
-                    className="text-xs font-bold text-[#115e59] hover:text-[#0f4c4a] flex items-center gap-1 cursor-pointer shrink-0"
-                  >
-                    <span>Queue Details</span>
-                    <ArrowRight size={13} />
-                  </button>
+
+                  {isAdmin ? (
+                    <button
+                      onClick={() => {
+                        setTempCostConfig(costConfig);
+                        setIsCostModalOpen(true);
+                      }}
+                      className="px-2.5 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold rounded-lg border border-stone-200 flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <Sliders size={12} />
+                      <span>Edit Parameters</span>
+                    </button>
+                  ) : (
+                    <span className="px-2.5 py-1 bg-stone-100 text-stone-600 text-xs font-semibold rounded-lg border border-stone-200 flex items-center gap-1">
+                      <Lock size={12} />
+                      <span>Admin Fixed</span>
+                    </span>
+                  )}
                 </div>
 
                 {/* Mobile Sub-header (when expanded) */}
                 <div className="flex md:hidden items-center justify-between gap-2 pt-3">
                   <p className="text-xs text-slate-500 font-medium leading-tight">
-                    Spindle telemetry & cutting operational load
+                    Fixed administrative operational parameters
                   </p>
-                  <button
-                    onClick={() => setActiveSubTab('queue')}
-                    className="text-xs font-bold text-[#115e59] hover:text-[#0f4c4a] flex items-center gap-1 cursor-pointer shrink-0"
-                  >
-                    <span>Queue Details</span>
-                    <ArrowRight size={13} />
-                  </button>
+                  {isAdmin ? (
+                    <button
+                      onClick={() => {
+                        setTempCostConfig(costConfig);
+                        setIsCostModalOpen(true);
+                      }}
+                      className="px-2.5 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold rounded-lg border border-stone-200 flex items-center gap-1.5 transition cursor-pointer shrink-0"
+                    >
+                      <Sliders size={12} />
+                      <span>Edit</span>
+                    </button>
+                  ) : (
+                    <span className="px-2 py-0.5 bg-stone-100 text-stone-600 text-[11px] font-semibold rounded-lg border border-stone-200 flex items-center gap-1 shrink-0">
+                      <Lock size={11} />
+                      <span>Fixed</span>
+                    </span>
+                  )}
                 </div>
 
-                {/* 4 Cards (2x2 Grid) */}
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                      <span className="w-2 h-2 rounded-full bg-amber-500" />
-                      <span>Active Queue</span>
-                    </div>
-                    <div className="text-2xl font-black text-slate-900 mt-1 font-display">
-                      {metrics.activeQueueCount} <span className="text-xs text-slate-500 font-normal">jobs</span>
-                    </div>
-                    <div className="text-[11px] text-amber-800 font-medium mt-0.5">
-                      {metrics.inProgressJobs} currently carving
-                    </div>
+                {/* List of cost parameters */}
+                <div className="space-y-2 text-xs">
+                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
+                    <span className="text-slate-600 font-medium">Loan EMI:</span>
+                    <span className="font-bold text-slate-900">₹{costConfig.loanEmi.toLocaleString('en-IN')}</span>
                   </div>
-
-                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                      <span>Completed ({currentMonthAbbr})</span>
-                    </div>
-                    <div className="text-2xl font-black text-slate-900 mt-1 font-display">
-                      {metrics.completedJobs}
-                    </div>
-                    <div className="text-[11px] text-emerald-700 font-medium mt-0.5">
-                      100% QA pass rate
-                    </div>
+                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
+                    <span className="text-slate-600 font-medium">Worker 1 Salary:</span>
+                    <span className="font-bold text-slate-900">₹{costConfig.worker1Salary.toLocaleString('en-IN')}</span>
                   </div>
-
-                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                      <Clock size={13} className="text-teal-600" />
-                      <span>Machining Hours</span>
-                    </div>
-                    <div className="text-2xl font-black text-slate-900 mt-1 font-display">
-                      {metrics.monthMachiningHours} <span className="text-xs text-slate-500 font-normal">hrs</span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 font-medium mt-0.5">
-                      Logged this month
-                    </div>
+                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
+                    <span className="text-slate-600 font-medium">Worker 2 Salary:</span>
+                    <span className="font-bold text-slate-900">₹{costConfig.worker2Salary.toLocaleString('en-IN')}</span>
                   </div>
-
-                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                      <AlertTriangle size={13} className={metrics.toolsNeedingAttentionCount > 0 ? 'text-rose-500' : 'text-emerald-600'} />
-                      <span>Tool Health</span>
-                    </div>
-                    <div className="text-2xl font-black text-slate-900 mt-1 font-display">
-                      {metrics.toolsNeedingAttentionCount} <span className="text-xs text-slate-500 font-normal">Alert{metrics.toolsNeedingAttentionCount !== 1 ? 's' : ''}</span>
-                    </div>
-                    <div className="text-[11px] font-medium mt-0.5 truncate text-slate-500">
-                      {metrics.toolsNeedingAttentionCount > 0 ? 'Bit wear threshold reached' : 'All tools within safe tolerances'}
-                    </div>
+                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
+                    <span className="text-slate-600 font-medium">Tools & Consumables:</span>
+                    <span className="font-bold text-slate-900">₹{costConfig.toolsConsumables.toLocaleString('en-IN')}</span>
+                  </div>
+                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
+                    <span className="text-slate-600 font-medium">Electricity & Misc:</span>
+                    <span className="font-bold text-slate-900">₹{costConfig.electricityMisc.toLocaleString('en-IN')}</span>
+                  </div>
+                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
+                    <span className="text-slate-600 font-medium">Working Days / Month:</span>
+                    <span className="font-bold text-slate-900">{costConfig.workingDays} Days</span>
                   </div>
                 </div>
 
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] text-slate-500 pt-1 border-t border-stone-100">
-                  <span>Fleet Efficiency: {((Math.max(1, metrics.inProgressJobs) / DEFAULT_MACHINES.length) * 100).toFixed(1)}% operational</span>
-                  <span className="font-semibold text-emerald-700">All dust collectors active</span>
+                {/* Calculated Summary Box */}
+                <div className="p-3.5 bg-slate-50/80 rounded-xl border border-slate-200/70 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-slate-700">Monthly Cost Target:</span>
+                    <span className="text-base font-black text-slate-900 font-display">
+                      ₹{monthlyCostTarget.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-600">Daily Break-even:</span>
+                    <span className="font-bold text-slate-800">
+                      ₹{Math.round(dailyBreakEven).toLocaleString('en-IN')} / day
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-600">Recommended Target (+20%):</span>
+                    <span className="font-black text-emerald-700">
+                      ₹{Math.round(recommendedDailyTarget).toLocaleString('en-IN')} / day
+                    </span>
+                  </div>
+                </div>
+
+                <div className="text-[11px] italic text-slate-400">
+                  *Locked by Admin. Automatically syncs to daily logs & monthly projections.*
                 </div>
               </div>
             </div>
@@ -3313,7 +3452,7 @@ export default function CNCWorkshopTab({
           <div className="block md:hidden space-y-2">
             {filteredQueueItems.map(item => {
               const isExpanded = expandedJobIds.has(item.id);
-              const job = item.rawJob;
+              const job: CNCJob | null = item.rawJob ?? null;
               const order = item.rawOrder;
 
               const articleNo = job?.article_no || job?.job_number || item.article_no;

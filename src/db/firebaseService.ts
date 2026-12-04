@@ -1014,7 +1014,7 @@ export async function saveCRMQuotationToFirebase(quote: CRMQuotation, actor?: Us
               if (typeof img === 'string') return { url: img, description: '' };
               if (img && typeof img === 'object' && img.url) return { url: img.url, description: img.description || '' };
               return null;
-            }).filter(Boolean)
+            }).filter((img): img is { url: string; description: string } => img !== null)
           : []
       })) : []
     };
@@ -1851,7 +1851,6 @@ export async function checkOperatorInviteByEmail(email: string): Promise<Operato
     return null;
   }
 }
-
 
 
 

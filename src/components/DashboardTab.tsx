@@ -19,6 +19,14 @@
     ArrowUpRight
   } from 'lucide-react';
   import { formatToDDMMYYYY, compareOrdersByArticleSerialDesc } from '../utils';
+  import {
+    DateRangeFilter,
+    DateRangePreset,
+    getDateFilterBounds,
+    getKolkataDateString,
+    getKolkataDaysAgoDateString,
+    isDateInBounds,
+  } from './DateRangeFilter';
 
   interface DashboardTabProps {
     orders: Order[];
@@ -33,36 +41,6 @@
       action: 'add-customer' | 'new-quotation' | 'invoiced-all' | 'invoiced-received' | 'invoiced-due'
     ) => void;
   }
-
-  const isDateInBounds = (
-    dateStr?: string,
-    startMs?: number | null,
-    endMs?: number | null
-  ): boolean => {
-    if (startMs === null && endMs === null) return true;
-    if (!dateStr) return false;
-
-    let time: number | null = null;
-    const str = String(dateStr).trim();
-
-    if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
-      const datePart = str.split('T')[0];
-      const parts = datePart.split('-');
-      time = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 12, 0, 0).getTime();
-    } else if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}/.test(str)) {
-      const parts = str.split(/[\/\-]/);
-      time = new Date(Number(parts[2]), Number(parts[1]) - 1, Number(parts[0]), 12, 0, 0).getTime();
-    } else {
-      const parsed = new Date(str).getTime();
-      if (!isNaN(parsed)) time = parsed;
-    }
-
-    if (time === null || isNaN(time)) return false;
-
-    if (startMs != null && time < startMs) return false;
-    if (endMs != null && time > endMs) return false;
-    return true;
-  };
 
   export const isQuotationDeleted = (q: any): boolean => {
     if (!q || !q.id || !String(q.id).trim()) return true;
@@ -176,7 +154,7 @@
         const isLinked =
           cp.id === `pay_${q.id}` ||
           cp.order_id === q.id ||
-          (Boolean(cp.order_id) && linkedOrderIds.has(cp.order_id));
+          (Boolean(cp.order_id) && cp.order_id != null && linkedOrderIds.has(cp.order_id));
 
         if (isLinked) {
           usedCrmPaymentIds.add(cpKey);
@@ -230,14 +208,11 @@
     onQuickCrmAction,
   }: DashboardTabProps) {
     // Date Range Filter State
-    type DateRangePreset = 'today' | '7days' | '30days' | '4months' | 'currentmonth' | 'all' | 'custom';
     const [datePreset, setDatePreset] = React.useState<DateRangePreset>('currentmonth');
-    const [customStartDate, setCustomStartDate] = React.useState<string>(() => {
-      const d = new Date();
-      d.setDate(d.getDate() - 7);
-      return d.toISOString().split('T')[0];
-    });
-    const [customEndDate, setCustomEndDate] = React.useState<string>(() => new Date().toISOString().split('T')[0]);
+    const [customStartDate, setCustomStartDate] = React.useState<string>(() =>
+      getKolkataDaysAgoDateString(7)
+    );
+    const [customEndDate, setCustomEndDate] = React.useState<string>(() => getKolkataDateString());
     const [isFilterLoading, setIsFilterLoading] = React.useState<boolean>(false);
 
     const handlePresetChange = (preset: DateRangePreset) => {
@@ -247,61 +222,6 @@
       setTimeout(() => {
         setIsFilterLoading(false);
       }, 200);
-    };
-
-    const getDateFilterBounds = (
-      preset: DateRangePreset,
-      customStart?: string,
-      customEnd?: string
-    ): { startMs: number | null; endMs: number | null } => {
-      if (preset === 'all') return { startMs: null, endMs: null };
-
-      const now = new Date();
-      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-      const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-
-      if (preset === 'today') {
-        return { startMs: todayStart.getTime(), endMs: todayEnd.getTime() };
-      }
-
-      if (preset === '7days') {
-        const start = new Date(todayStart);
-        start.setDate(start.getDate() - 6);
-        return { startMs: start.getTime(), endMs: todayEnd.getTime() };
-      }
-
-      if (preset === '30days') {
-        const start = new Date(todayStart);
-        start.setDate(start.getDate() - 29);
-        return { startMs: start.getTime(), endMs: todayEnd.getTime() };
-      }
-
-      if (preset === '4months') {
-        const start = new Date(todayStart);
-        start.setMonth(start.getMonth() - 4);
-        return { startMs: start.getTime(), endMs: todayEnd.getTime() };
-      }
-
-      if (preset === 'currentmonth') {
-        const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-        return { startMs: start.getTime(), endMs: todayEnd.getTime() };
-      }
-
-      if (preset === 'custom') {
-        let sMs: number | null = null;
-        let eMs: number | null = null;
-        if (customStart) {
-          const s = new Date(customStart + 'T00:00:00');
-          if (!isNaN(s.getTime())) sMs = s.getTime();
-        }
-        if (customEnd) {
-          const e = new Date(customEnd + 'T23:59:59.999');
-          if (!isNaN(e.getTime())) eMs = e.getTime();
-        }
-        return { startMs: sMs, endMs: eMs };
-      }
-
-      return { startMs: null, endMs: null };
     };
 
     // Filter collections based on active date filter bounds
@@ -498,100 +418,14 @@
           {/* Filter and Action Buttons */}
           <div className="flex flex-wrap items-center gap-2.5">
             {/* Date Filter Bar */}
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center bg-stone-200/70 p-0.5 rounded-2xl gap-0.5 overflow-x-auto max-w-full">
-                <button
-                  onClick={() => handlePresetChange('today')}
-                  className={`whitespace-nowrap px-3 py-1.5 text-xs font-bold transition rounded-xl cursor-pointer ${
-                    datePreset === 'today'
-                      ? 'bg-[#593622] text-white shadow-xs'
-                      : 'text-stone-700 hover:text-stone-900 hover:bg-stone-300/50'
-                  }`}
-                >
-                  Today
-                </button>
-                <button
-                  onClick={() => handlePresetChange('7days')}
-                  className={`whitespace-nowrap px-3 py-1.5 text-xs font-bold transition rounded-xl cursor-pointer ${
-                    datePreset === '7days'
-                      ? 'bg-[#593622] text-white shadow-xs'
-                      : 'text-stone-700 hover:text-stone-900 hover:bg-stone-300/50'
-                  }`}
-                >
-                  7 Days
-                </button>
-                <button
-                  onClick={() => handlePresetChange('30days')}
-                  className={`whitespace-nowrap px-3 py-1.5 text-xs font-bold transition rounded-xl cursor-pointer ${
-                    datePreset === '30days'
-                      ? 'bg-[#593622] text-white shadow-xs'
-                      : 'text-stone-700 hover:text-stone-900 hover:bg-stone-300/50'
-                  }`}
-                >
-                  30 Days
-                </button>
-                <button
-                  onClick={() => handlePresetChange('4months')}
-                  className={`whitespace-nowrap px-3 py-1.5 text-xs font-bold transition rounded-xl cursor-pointer ${
-                    datePreset === '4months'
-                      ? 'bg-[#593622] text-white shadow-xs'
-                      : 'text-stone-700 hover:text-stone-900 hover:bg-stone-300/50'
-                  }`}
-                >
-                  4 Months
-                </button>
-                <button
-                  onClick={() => handlePresetChange('currentmonth')}
-                  className={`whitespace-nowrap px-3 py-1.5 text-xs font-bold transition rounded-xl cursor-pointer ${
-                    datePreset === 'currentmonth'
-                      ? 'bg-[#593622] text-white shadow-xs'
-                      : 'text-stone-700 hover:text-stone-900 hover:bg-stone-300/50'
-                  }`}
-                >
-                  Current Month
-                </button>
-                <button
-                  onClick={() => handlePresetChange('all')}
-                  className={`whitespace-nowrap px-3 py-1.5 text-xs font-bold transition rounded-xl cursor-pointer ${
-                    datePreset === 'all'
-                      ? 'bg-[#593622] text-white shadow-xs'
-                      : 'text-stone-700 hover:text-stone-900 hover:bg-stone-300/50'
-                  }`}
-                >
-                  All Time
-                </button>
-                <button
-                  onClick={() => handlePresetChange('custom')}
-                  className={`whitespace-nowrap px-3 py-1.5 text-xs font-bold transition rounded-xl cursor-pointer ${
-                    datePreset === 'custom'
-                      ? 'bg-[#593622] text-white shadow-xs'
-                      : 'text-stone-700 hover:text-stone-900 hover:bg-stone-300/50'
-                  }`}
-                >
-                  Custom Range
-                </button>
-              </div>
-
-              {/* Custom Range Picker Drawer */}
-              {datePreset === 'custom' && (
-                <div className="flex items-center gap-2 pt-1">
-                  <span className="text-[11px] font-semibold text-stone-500">From:</span>
-                  <input
-                    type="date"
-                    value={customStartDate}
-                    onChange={(e) => setCustomStartDate(e.target.value)}
-                    className="border border-stone-300 rounded-lg px-2 py-1 text-xs text-stone-700 focus:outline-none focus:ring-1 focus:ring-[#593622] bg-white"
-                  />
-                  <span className="text-[11px] font-semibold text-stone-500">To:</span>
-                  <input
-                    type="date"
-                    value={customEndDate}
-                    onChange={(e) => setCustomEndDate(e.target.value)}
-                    className="border border-stone-300 rounded-lg px-2 py-1 text-xs text-stone-700 focus:outline-none focus:ring-1 focus:ring-[#593622] bg-white"
-                  />
-                </div>
-              )}
-            </div>
+            <DateRangeFilter
+              value={datePreset}
+              onChange={handlePresetChange}
+              customStartDate={customStartDate}
+              onCustomStartDateChange={setCustomStartDate}
+              customEndDate={customEndDate}
+              onCustomEndDateChange={setCustomEndDate}
+            />
 
             {onQuickCrmAction && (
               <div className="flex items-center gap-2.5 shrink-0">

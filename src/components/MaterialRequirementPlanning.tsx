@@ -28,34 +28,16 @@ import {
 } from 'lucide-react';
 import { Order, Customer, StatusLog } from '../types';
 import { db, handleFirestoreError, OperationType } from '../db/firebase';
-import { collection, doc, setDoc, onSnapshot, writeBatch } from 'firebase/firestore';
-
-// Types representing master inventory items
-interface HardwareItem {
-  id: string;
-  name: string;
-  category: 'Hinges' | 'Handles' | 'Drawer Channels' | 'Screws' | 'Locks' | 'Brackets' | 'Fasteners' | 'Glass Fittings' | 'Other Accessories';
-  available_stock: number;
-  reserved_stock: number;
-  unit: string; // pcs, sets, boxes, kgs
-  low_threshold: number;
-  unit_cost: number;
-  supplier: string;
-}
-
-interface WoodItem {
-  id: string;
-  name: string;
-  category: 'Plywood' | 'MDF' | 'HDF' | 'Particle Board' | 'Teak Wood' | 'Oak Wood' | 'Laminate Sheets' | 'Veneers' | 'Solid Wood' | 'Other Custom Materials';
-  thickness: string; // e.g. 18mm, 12mm, 3 inches
-  grade: string; // e.g. IS:710, Premium, First-Class
-  available_stock: number;
-  reserved_stock: number;
-  unit: string; // sheets, CFT, sqft
-  low_threshold: number;
-  unit_cost: number;
-  supplier: string;
-}
+import { collection, deleteDoc, doc, setDoc, onSnapshot, writeBatch, DocumentReference } from 'firebase/firestore';
+import {
+  HardwareItem,
+  WoodItem,
+  ConsumptionLog,
+  isConfirmedSeededHardwareDoc,
+  isConfirmedSeededWoodDoc,
+  isConfirmedSeededConsumptionLogDoc,
+  computeMRPOverviewStats,
+} from './mrpHelpers';
 
 interface ProjectBOMItem {
   id: string; // links to master item (either wood_ or hw_)
@@ -65,67 +47,6 @@ interface ProjectBOMItem {
   unit: string;
 }
 
-// Preseeded default lists for Hardware Master
-const PRESEEDED_HARDWARE: HardwareItem[] = [
-  { id: 'hw_1', name: 'Concealed Soft-Close Hinges 3D (Clip-on)', category: 'Hinges', available_stock: 140, reserved_stock: 32, unit: 'pcs', low_threshold: 40, unit_cost: 140, supplier: 'Vardhman Hardware Solutions' },
-  { id: 'hw_2', name: 'Premium Solid Brass Pull Handles 8"', category: 'Handles', available_stock: 35, reserved_stock: 8, unit: 'pcs', low_threshold: 12, unit_cost: 380, supplier: 'Royal Antique Brass Works' },
-  { id: 'hw_3', name: 'Classic Telescopic Soft-Close Drawer Rails 18"', category: 'Drawer Channels', available_stock: 24, reserved_stock: 10, unit: 'sets', low_threshold: 10, unit_cost: 320, supplier: 'Apex Hardware Hub' },
-  { id: 'hw_4', name: 'Twin-Thread Self-Drilling Wood Screws 1.5"', category: 'Screws', available_stock: 1800, reserved_stock: 450, unit: 'pcs', low_threshold: 500, unit_cost: 1.5, supplier: 'Metro Fasteners Pvt Ltd' },
-  { id: 'hw_5', name: 'Heavy Duty 3-Bolt Wardrobe Sliding Lock set', category: 'Locks', available_stock: 15, reserved_stock: 6, unit: 'pcs', low_threshold: 5, unit_cost: 290, supplier: 'Vardhman Hardware Solutions' },
-  { id: 'hw_6', name: 'Sofa Cone Profile Leg Studs (Electroplated Diamond)', category: 'Other Accessories', available_stock: 18, reserved_stock: 8, unit: 'pcs', low_threshold: 16, unit_cost: 190, supplier: 'Royal Antique Brass Works' },
-  { id: 'hw_7', name: 'Reinforced Steel Structural Corner Brackets', category: 'Brackets', available_stock: 75, reserved_stock: 12, unit: 'pcs', low_threshold: 20, unit_cost: 48, supplier: 'Metro Fasteners Pvt Ltd' }
-];
-
-// Preseeded default lists for Wood Master
-const PRESEEDED_WOOD: WoodItem[] = [
-  { id: 'wd_1', name: 'Century Premium Waterproof Marine Plywood', category: 'Plywood', thickness: '18mm', grade: 'IS:710 Marine', available_stock: 22, reserved_stock: 8, unit: 'sheets', low_threshold: 6, unit_cost: 2400, supplier: 'Century Ply Corp' },
-  { id: 'wd_2', name: 'Action TESA High-Density HDHMR Board', category: 'HDF', thickness: '12mm', grade: 'Premium Water Resistant', available_stock: 14, reserved_stock: 4, unit: 'sheets', low_threshold: 5, unit_cost: 1750, supplier: 'TESA Distributor Co' },
-  { id: 'wd_3', name: 'Nagpur Teak Wood Square Rough Logs', category: 'Teak Wood', thickness: 'Rough Sawn (Various)', grade: 'Grade-A Forest Timber', available_stock: 28.5, reserved_stock: 12.0, unit: 'CFT', low_threshold: 10.0, unit_cost: 3450, supplier: 'Central Railway Timber Depot' },
-  { id: 'wd_4', name: 'American White Hardwood Oak Beams', category: 'Oak Wood', thickness: '2 inches', grade: 'FAS Premium Premium', available_stock: 8.4, reserved_stock: 2.0, unit: 'CFT', low_threshold: 5.0, unit_cost: 4900, supplier: 'National Exotics Import' },
-  { id: 'wd_5', name: 'Gold Gloss Acrylic Finish Laminate Leaf', category: 'Laminate Sheets', thickness: '1mm', grade: 'Gloss Deco S-F', available_stock: 12, reserved_stock: 2, unit: 'sheets', low_threshold: 4, unit_cost: 1150, supplier: 'Royale Touche' }
-];
-
-// Default dynamic BOM presets based on category keywords
-const BOM_PRESETS: Record<string, Omit<ProjectBOMItem, 'id'>[]> = {
-  bed: [
-    { name: 'Century Premium Waterproof Marine Plywood', type: 'wood', required_qty: 6, unit: 'sheets' },
-    { name: 'Nagpur Teak Wood Square Rough Logs', type: 'wood', required_qty: 8.5, unit: 'CFT' },
-    { name: 'Twin-Thread Self-Drilling Wood Screws 1.5"', type: 'hardware', required_qty: 120, unit: 'pcs' },
-    { name: 'Reinforced Steel Structural Corner Brackets', type: 'hardware', required_qty: 12, unit: 'pcs' }
-  ],
-  wardrobe: [
-    { name: 'Century Premium Waterproof Marine Plywood', type: 'wood', required_qty: 8, unit: 'sheets' },
-    { name: 'Gold Gloss Acrylic Finish Laminate Leaf', type: 'wood', required_qty: 4, unit: 'sheets' },
-    { name: 'Concealed Soft-Close Hinges 3D (Clip-on)', type: 'hardware', required_qty: 16, unit: 'pcs' },
-    { name: 'Premium Solid Brass Pull Handles 8"', type: 'hardware', required_qty: 4, unit: 'pcs' },
-    { name: 'Heavy Duty 3-Bolt Wardrobe Sliding Lock set', type: 'hardware', required_qty: 2, unit: 'pcs' },
-    { name: 'Twin-Thread Self-Drilling Wood Screws 1.5"', type: 'hardware', required_qty: 180, unit: 'pcs' }
-  ],
-  table: [
-    { name: 'Nagpur Teak Wood Square Rough Logs', type: 'wood', required_qty: 3.2, unit: 'CFT' },
-    { name: 'Gold Gloss Acrylic Finish Laminate Leaf', type: 'wood', required_qty: 1, unit: 'sheets' },
-    { name: 'Classic Telescopic Soft-Close Drawer Rails 18"', type: 'hardware', required_qty: 2, unit: 'sets' },
-    { name: 'Premium Solid Brass Pull Handles 8"', type: 'hardware', required_qty: 2, unit: 'pcs' },
-    { name: 'Twin-Thread Self-Drilling Wood Screws 1.5"', type: 'hardware', required_qty: 40, unit: 'pcs' }
-  ],
-  sofa: [
-    { name: 'Nagpur Teak Wood Square Rough Logs', type: 'wood', required_qty: 4.8, unit: 'CFT' },
-    { name: 'Sofa Cone Profile Leg Studs (Electroplated Diamond)', type: 'hardware', required_qty: 4, unit: 'pcs' },
-    { name: 'Twin-Thread Self-Drilling Wood Screws 1.5"', type: 'hardware', required_qty: 60, unit: 'pcs' },
-    { name: 'Reinforced Steel Structural Corner Brackets', type: 'hardware', required_qty: 8, unit: 'pcs' }
-  ]
-};
-
-// Simulated Consumption History logs
-interface ConsumptionLog {
-  id: string;
-  itemName: string;
-  quantityConsumed: number;
-  unit: string;
-  orderArticleNo: string;
-  timestamp: string;
-}
-
 interface MaterialRequirementPlanningProps {
   selectedOrderId: string;
   orders: Order[];
@@ -133,14 +54,41 @@ interface MaterialRequirementPlanningProps {
   onOrderUpdate?: (updatedOrder: Order, newLog?: StatusLog) => void;
 }
 
+const EMPTY_HARDWARE_FORM: Omit<HardwareItem, 'id'> = {
+  name: '',
+  category: 'Hinges',
+  available_stock: 0,
+  reserved_stock: 0,
+  unit: 'pcs',
+  low_threshold: 0,
+  unit_cost: 0,
+  supplier: '',
+};
+
+const EMPTY_WOOD_FORM: Omit<WoodItem, 'id'> = {
+  name: '',
+  category: 'Plywood',
+  thickness: '',
+  grade: '',
+  available_stock: 0,
+  reserved_stock: 0,
+  unit: 'sheets',
+  low_threshold: 0,
+  unit_cost: 0,
+  supplier: '',
+};
+
 export default function MaterialRequirementPlanning({ selectedOrderId, orders, customers = [], onOrderUpdate }: MaterialRequirementPlanningProps) {
-  // Navigation tabs: 'dashboard', 'hardware', 'wood', 'consumption'
+  // Navigation tabs: 'dashboard', 'hardware', 'wood'
   const [activeTab, setActiveTab] = useState<'dashboard' | 'hardware' | 'wood'>('dashboard');
 
   // Master databases loaded from Firestore in real-time
   const [hardwareInventory, setHardwareInventory] = useState<HardwareItem[]>([]);
   const [woodInventory, setWoodInventory] = useState<WoodItem[]>([]);
   const [consumptionLogs, setConsumptionLogs] = useState<ConsumptionLog[]>([]);
+
+  // Non-blocking inline feedback message for add/update/delete actions
+  const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
 
   // Current active project chosen for BOM allocation
   const [activeProjectId, setActiveProjectId] = useState<string>(selectedOrderId || (orders.length > 0 ? orders[0].id : ''));
@@ -152,29 +100,47 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
   const [newBomMatType, setNewBomMatType] = useState<'wood' | 'hardware'>('wood');
   const [requisitionOutput, setRequisitionOutput] = useState<{ name: string; type: string; shortage: number; unit: string; cost: number }[]>([]);
 
-  // Master creation form states
-  const [newHw, setNewHw] = useState<Omit<HardwareItem, 'id'>>({
-    name: '', category: 'Hinges', available_stock: 50, reserved_stock: 0, unit: 'pcs', low_threshold: 10, unit_cost: 120, supplier: ''
-  });
-  const [newWd, setNewWd] = useState<Omit<WoodItem, 'id'>>({
-    name: '', category: 'Plywood', thickness: '18mm', grade: 'IS:710', available_stock: 10, reserved_stock: 0, unit: 'sheets', low_threshold: 3, unit_cost: 2200, supplier: ''
-  });
+  // Master creation form states (clean empty/zero defaults — zero demo values)
+  const [newHw, setNewHw] = useState<Omit<HardwareItem, 'id'>>(EMPTY_HARDWARE_FORM);
+  const [newWd, setNewWd] = useState<Omit<WoodItem, 'id'>>(EMPTY_WOOD_FORM);
 
-  // real-time sync with firestore
+  // Real-time sync with Firestore (zero auto-seeding; strips & deletes only confirmed legacy seeded sample docs)
   useEffect(() => {
+    try {
+      localStorage.removeItem('mrp_hardware_v2');
+      localStorage.removeItem('mrp_wood_v2');
+      localStorage.removeItem('mrp_consumption_logs');
+    } catch {
+      // Ignore storage unavailability
+    }
+
+    const purgeSeededDocs = async (refs: DocumentReference[], pathLabel: string) => {
+      if (refs.length === 0) return;
+      try {
+        const batch = writeBatch(db);
+        refs.forEach((ref) => batch.delete(ref));
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, pathLabel);
+      }
+    };
+
     const unsubHardware = onSnapshot(
       collection(db, 'mrp_hardware'),
-      async (snapshot) => {
-        if (snapshot.empty) {
-          console.log("Seeding mrp_hardware collection in Firestore...");
-          const batch = writeBatch(db);
-          for (const item of PRESEEDED_HARDWARE) {
-            batch.set(doc(db, 'mrp_hardware', item.id), item);
+      (snapshot) => {
+        const seededRefs: DocumentReference[] = [];
+        const items: HardwareItem[] = [];
+        snapshot.docs.forEach((docSnap) => {
+          const data = { ...(docSnap.data() as HardwareItem), id: docSnap.id };
+          if (isConfirmedSeededHardwareDoc(docSnap.id, data)) {
+            seededRefs.push(docSnap.ref);
+          } else {
+            items.push(data);
           }
-          await batch.commit().catch(err => console.error("Hardware seed failed", err));
-        } else {
-          const items = snapshot.docs.map(doc => doc.data() as HardwareItem);
-          setHardwareInventory(items);
+        });
+        setHardwareInventory(items);
+        if (seededRefs.length > 0) {
+          void purgeSeededDocs(seededRefs, 'mrp_hardware');
         }
       },
       (error) => {
@@ -184,17 +150,20 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
 
     const unsubWood = onSnapshot(
       collection(db, 'mrp_wood'),
-      async (snapshot) => {
-        if (snapshot.empty) {
-          console.log("Seeding mrp_wood collection in Firestore...");
-          const batch = writeBatch(db);
-          for (const item of PRESEEDED_WOOD) {
-            batch.set(doc(db, 'mrp_wood', item.id), item);
+      (snapshot) => {
+        const seededRefs: DocumentReference[] = [];
+        const items: WoodItem[] = [];
+        snapshot.docs.forEach((docSnap) => {
+          const data = { ...(docSnap.data() as WoodItem), id: docSnap.id };
+          if (isConfirmedSeededWoodDoc(docSnap.id, data)) {
+            seededRefs.push(docSnap.ref);
+          } else {
+            items.push(data);
           }
-          await batch.commit().catch(err => console.error("Wood seed failed", err));
-        } else {
-          const items = snapshot.docs.map(doc => doc.data() as WoodItem);
-          setWoodInventory(items);
+        });
+        setWoodInventory(items);
+        if (seededRefs.length > 0) {
+          void purgeSeededDocs(seededRefs, 'mrp_wood');
         }
       },
       (error) => {
@@ -204,23 +173,21 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
 
     const unsubLogs = onSnapshot(
       collection(db, 'mrp_consumption_logs'),
-      async (snapshot) => {
-        if (snapshot.empty) {
-          console.log("Seeding mrp_consumption_logs collection in Firestore...");
-          const batch = writeBatch(db);
-          const initialLogs: ConsumptionLog[] = [
-            { id: 'c_1', itemName: 'Century Premium Waterproof Marine Plywood', quantityConsumed: 4, unit: 'sheets', orderArticleNo: 'ORD-5412', timestamp: '2026-06-01 14:10' },
-            { id: 'c_2', itemName: 'Concealed Soft-Close Hinges 3D (Clip-on)', quantityConsumed: 12, unit: 'pcs', orderArticleNo: 'ORD-5412', timestamp: '2026-06-01 14:15' },
-            { id: 'c_3', itemName: 'Nagpur Teak Wood Square Rough Logs', quantityConsumed: 3.5, unit: 'CFT', orderArticleNo: 'ORD-9021', timestamp: '2026-05-28 11:40' }
-          ];
-          for (const log of initialLogs) {
-            batch.set(doc(db, 'mrp_consumption_logs', log.id), log);
+      (snapshot) => {
+        const seededRefs: DocumentReference[] = [];
+        const logs: ConsumptionLog[] = [];
+        snapshot.docs.forEach((docSnap) => {
+          const data = { ...(docSnap.data() as ConsumptionLog), id: docSnap.id };
+          if (isConfirmedSeededConsumptionLogDoc(docSnap.id, data)) {
+            seededRefs.push(docSnap.ref);
+          } else {
+            logs.push(data);
           }
-          await batch.commit().catch(err => console.error("Logs seed failed", err));
-        } else {
-          const logs = snapshot.docs.map(doc => doc.data() as ConsumptionLog);
-          logs.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-          setConsumptionLogs(logs);
+        });
+        logs.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+        setConsumptionLogs(logs);
+        if (seededRefs.length > 0) {
+          void purgeSeededDocs(seededRefs, 'mrp_consumption_logs');
         }
       },
       (error) => {
@@ -242,51 +209,22 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
     }
   }, [selectedOrderId]);
 
-  // Dynamic BOM Loader from Firestore with automatic fallback + initial seed
-  const activeProject = orders.find(o => o.id === activeProjectId);
-  const activeProjectCategory = activeProject?.category || '';
-  const activeProjectSubCategory = activeProject?.sub_category || '';
-
+  // Dynamic BOM Loader from Firestore (empty when no project BOM exists; never seeds preset demo items)
   useEffect(() => {
-    if (!activeProjectId) return;
+    if (!activeProjectId) {
+      setSelectedProjectBOM([]);
+      return;
+    }
 
     const savedBOMKey = activeProjectId;
     const unsubBOM = onSnapshot(
       doc(db, 'mrp_project_boms', savedBOMKey),
-      async (snapshot) => {
+      (snapshot) => {
         if (snapshot.exists()) {
           const data = snapshot.data();
-          if (data && data.items) {
-            setSelectedProjectBOM(data.items);
-          }
+          setSelectedProjectBOM(Array.isArray(data?.items) ? data.items : []);
         } else {
-          // fallback mapping category names or items to appropriate templates
-          const sub = activeProjectSubCategory.toLowerCase();
-          const cat = activeProjectCategory.toLowerCase();
-          let key = 'bed';
-
-          if (sub.includes('cabinet') || sub.includes('wardrobe') || sub.includes('almirah') || cat.includes('kitchen')) {
-            key = 'wardrobe';
-          } else if (sub.includes('table') || sub.includes('desk') || sub.includes('dining')) {
-            key = 'table';
-          } else if (sub.includes('sofa') || sub.includes('chair') || sub.includes('couch')) {
-            key = 'sofa';
-          }
-
-          const matchedTemplate = BOM_PRESETS[key] || BOM_PRESETS.bed;
-          const initialBOM: ProjectBOMItem[] = matchedTemplate.map((item, idx) => ({
-            id: `${item.type}_item_${idx}`,
-            name: item.name,
-            type: item.type,
-            required_qty: item.required_qty,
-            unit: item.unit
-          }));
-
-          setSelectedProjectBOM(initialBOM);
-          await setDoc(doc(db, 'mrp_project_boms', savedBOMKey), {
-            projectId: savedBOMKey,
-            items: initialBOM
-          }).catch(err => handleFirestoreError(err, OperationType.WRITE, `mrp_project_boms/${savedBOMKey}`));
+          setSelectedProjectBOM([]);
         }
       },
       (error) => {
@@ -297,7 +235,7 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
     return () => {
       unsubBOM();
     };
-  }, [activeProjectId, activeProjectCategory, activeProjectSubCategory]);
+  }, [activeProjectId]);
 
   // Save changes back to Firestore project storage
   const saveActiveProjectBOM = async (updatedBOM: ProjectBOMItem[]) => {
@@ -514,7 +452,7 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
           type: bom.type,
           shortage: bom.required_qty,
           unit: bom.unit,
-          cost: bom.type === 'wood' ? bom.required_qty * 1800 : bom.required_qty * 150
+          cost: 0
         });
       }
     });
@@ -529,13 +467,15 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
 
     const added: HardwareItem = {
       ...newHw,
+      name: newHw.name.trim(),
+      supplier: newHw.supplier.trim(),
       id: `hw_custom_${Date.now()}`
     };
 
     try {
       await setDoc(doc(db, 'mrp_hardware', added.id), added);
-      setNewHw({ name: '', category: 'Hinges', available_stock: 50, reserved_stock: 0, unit: 'pcs', low_threshold: 10, unit_cost: 120, supplier: '' });
-      alert('✅ Hardware master item created.');
+      setNewHw(EMPTY_HARDWARE_FORM);
+      setStatusFeedback(`Added "${added.name}" to Hardware Master.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `mrp_hardware/${added.id}`);
     }
@@ -547,31 +487,89 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
 
     const added: WoodItem = {
       ...newWd,
+      name: newWd.name.trim(),
+      thickness: newWd.thickness.trim(),
+      grade: newWd.grade.trim(),
+      supplier: newWd.supplier.trim(),
       id: `wood_custom_${Date.now()}`
     };
 
     try {
       await setDoc(doc(db, 'mrp_wood', added.id), added);
-      setNewWd({ name: '', category: 'Plywood', thickness: '18mm', grade: 'IS:710', available_stock: 10, reserved_stock: 0, unit: 'sheets', low_threshold: 3, unit_cost: 2200, supplier: '' });
-      alert('✅ Wood master item created.');
+      setNewWd(EMPTY_WOOD_FORM);
+      setStatusFeedback(`Added "${added.name}" to Wood & Boards Master.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `mrp_wood/${added.id}`);
     }
   };
 
-  // Dashboard Aggregates
-  const totalHwStockCount = hardwareInventory.reduce((acc, h) => acc + h.available_stock, 0);
-  const totalWoodStockCount = woodInventory.reduce((acc, w) => acc + w.available_stock, 0);
-  
-  // Inventory financial evaluation
-  const hwInventoryValue = hardwareInventory.reduce((acc, h) => acc + (h.available_stock * h.unit_cost), 0);
-  const woodInventoryValue = woodInventory.reduce((acc, w) => acc + (w.available_stock * w.unit_cost), 0);
-  const totalValue = hwInventoryValue + woodInventoryValue;
+  const handleUpdateHardwareStock = async (item: HardwareItem, nextStock: number) => {
+    const val = Math.max(0, Number.isFinite(nextStock) ? nextStock : 0);
+    setHardwareInventory((current) =>
+      current.map((x) => (x.id === item.id ? { ...x, available_stock: val } : x))
+    );
+    try {
+      await setDoc(
+        doc(db, 'mrp_hardware', item.id),
+        { ...item, available_stock: val },
+        { merge: true }
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `mrp_hardware/${item.id}`);
+    }
+  };
 
-  // Calculate alert counts
-  const hwLowCount = hardwareInventory.filter(h => h.available_stock <= h.low_threshold).length;
-  const woodLowCount = woodInventory.filter(w => w.available_stock <= w.low_threshold).length;
-  const totalAlertCount = hwLowCount + woodLowCount;
+  const handleDeleteHardwareItem = async (item: HardwareItem) => {
+    if (!confirm(`Remove ${item.name} from Master Hardware?`)) return;
+    setHardwareInventory((prev) => prev.filter((x) => x.id !== item.id));
+    try {
+      await deleteDoc(doc(db, 'mrp_hardware', item.id));
+      setStatusFeedback(`Removed "${item.name}" from Hardware Master.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `mrp_hardware/${item.id}`);
+    }
+  };
+
+  const handleUpdateWoodStock = async (item: WoodItem, nextStock: number) => {
+    const val = Math.max(0, Number.isFinite(nextStock) ? nextStock : 0);
+    setWoodInventory((current) =>
+      current.map((x) => (x.id === item.id ? { ...x, available_stock: val } : x))
+    );
+    try {
+      await setDoc(
+        doc(db, 'mrp_wood', item.id),
+        { ...item, available_stock: val },
+        { merge: true }
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `mrp_wood/${item.id}`);
+    }
+  };
+
+  const handleDeleteWoodItem = async (item: WoodItem) => {
+    if (!confirm(`Remove ${item.name} from Master Wood Database?`)) return;
+    setWoodInventory((prev) => prev.filter((x) => x.id !== item.id));
+    try {
+      await deleteDoc(doc(db, 'mrp_wood', item.id));
+      setStatusFeedback(`Removed "${item.name}" from Wood & Boards Master.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `mrp_wood/${item.id}`);
+    }
+  };
+
+  // Dashboard Aggregates computed strictly from live Firestore records
+  const {
+    totalHwStockCount,
+    totalWoodStockCount,
+    hwInventoryValue,
+    woodInventoryValue,
+    totalValue,
+    hwLowItems,
+    woodLowItems,
+    hwLowCount,
+    woodLowCount,
+    totalAlertCount,
+  } = computeMRPOverviewStats(hardwareInventory, woodInventory);
 
   // Identify active order products
   const activeProjectObj = orders.find(o => o.id === activeProjectId);
@@ -631,6 +629,19 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
           </button>
         </div>
       </div>
+
+      {statusFeedback && (
+        <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-between">
+          <span>{statusFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setStatusFeedback(null)}
+            className="text-emerald-700 hover:text-emerald-950 font-bold ml-4 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* TAB 1: OVERVIEW DASHBOARD */}
       {activeTab === 'dashboard' && (
@@ -703,13 +714,15 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                   </h3>
                   <p className="text-[10px] text-stone-400 mt-0.5">Critical restock thresholds crossed or reached</p>
                 </div>
-                <span className="text-[10px] font-mono px-2 py-0.5 bg-red-105 border border-red-200 text-red-700 rounded-lg uppercase font-bold">
-                  Refill Needed
-                </span>
+                {totalAlertCount > 0 && (
+                  <span className="text-[10px] font-mono px-2 py-0.5 bg-red-105 border border-red-200 text-red-700 rounded-lg uppercase font-bold">
+                    Refill Needed
+                  </span>
+                )}
               </div>
 
               <div className="space-y-2.5 overflow-y-auto max-h-[280px]">
-                {hardwareInventory.filter(h => h.available_stock <= h.low_threshold).map(item => (
+                {hwLowItems.map(item => (
                   <div key={item.id} className="flex items-center justify-between p-3 bg-red-50/30 rounded-xl border border-red-100 text-xs">
                     <div>
                       <strong className="text-stone-900 block">{item.name}</strong>
@@ -722,7 +735,7 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                   </div>
                 ))}
 
-                {woodInventory.filter(w => w.available_stock <= w.low_threshold).map(item => (
+                {woodLowItems.map(item => (
                   <div key={item.id} className="flex items-center justify-between p-3 bg-red-50/30 rounded-xl border border-red-100 text-xs">
                     <div>
                       <strong className="text-stone-900 block">{item.name}</strong>
@@ -735,10 +748,11 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                   </div>
                 ))}
 
-                {hardwareInventory.filter(h => h.available_stock <= h.low_threshold).length === 0 &&
-                 woodInventory.filter(w => w.available_stock <= w.low_threshold).length === 0 && (
+                {hwLowCount === 0 && woodLowCount === 0 && (
                   <div className="p-8 text-center text-stone-450 italic text-xs font-sans">
-                    ✨ No materials are below stock thresholds. Your inventory levels are optimal!
+                    {hardwareInventory.length === 0 && woodInventory.length === 0
+                      ? 'No low-stock alerts. Add hardware or wood inventory items to monitor stock thresholds.'
+                      : '✨ No materials are below stock thresholds. Your inventory levels are optimal!'}
                   </div>
                 )}
               </div>
@@ -773,6 +787,12 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                     </div>
                   </div>
                 ))}
+
+                {consumptionLogs.length === 0 && (
+                  <div className="p-8 text-center text-stone-450 italic text-xs font-sans">
+                    No material cutting or consumption history recorded yet.
+                  </div>
+                )}
               </div>
             </div>
 
@@ -842,8 +862,7 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                             type="number"
                             value={item.available_stock}
                             onChange={(e) => {
-                              const val = Math.max(0, Number(e.target.value));
-                              setHardwareInventory(current => current.map(x => x.id === item.id ? { ...x, available_stock: val } : x));
+                              void handleUpdateHardwareStock(item, Number(e.target.value));
                             }}
                             className="w-16 bg-stone-50 border p-1 rounded font-mono font-bold text-[#593622] text-center"
                           />
@@ -851,7 +870,7 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                         </td>
                         <td className="py-2.5 px-3 text-center font-mono text-stone-500">{item.reserved_stock} {item.unit}</td>
                         <td className="py-2.5 px-3 text-right font-mono text-stone-900">₹{item.unit_cost}</td>
-                        <td className="py-2.5 px-4 text-stone-500 font-normal">{item.supplier || 'Local Supplier'}</td>
+                        <td className="py-2.5 px-4 text-stone-500 font-normal">{item.supplier || '—'}</td>
                         <td className="py-2.5 px-3 text-center">
                           {isLow ? (
                             <span className="px-2 py-0.5 bg-red-50 text-red-800 border border-red-200 rounded-full text-[10px] font-black tracking-wide shrink-0 animate-pulse">
@@ -867,11 +886,9 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                           <button
                             type="button"
                             onClick={() => {
-                              if (confirm(`Remove ${item.name} from Master Hardware?`)) {
-                                setHardwareInventory(prev => prev.filter(x => x.id !== item.id));
-                              }
+                              void handleDeleteHardwareItem(item);
                             }}
-                            className="p-1 text-stone-400 hover:text-red-700 transition"
+                            className="p-1 text-stone-400 hover:text-red-700 transition cursor-pointer"
                           >
                             <Trash2 size={13} />
                           </button>
@@ -879,6 +896,13 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                       </tr>
                     );
                   })}
+                  {hardwareInventory.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="py-10 px-4 text-center text-stone-400 italic text-xs font-sans font-normal">
+                        No hardware inventory records found. Add your first hardware item using the form below.
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
@@ -967,7 +991,7 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                 <label className="block text-[10px] font-bold text-stone-400 uppercase mb-1">Registered Supplier</label>
                 <input
                   type="text"
-                  placeholder="e.g. Vardhman Fasteners"
+                  placeholder="Enter supplier name"
                   value={newHw.supplier}
                   onChange={(e) => setNewHw({ ...newHw, supplier: e.target.value })}
                   className="w-full bg-stone-50 border p-2 rounded-lg text-stone-900"
@@ -1032,8 +1056,7 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                             step="0.1"
                             value={item.available_stock}
                             onChange={(e) => {
-                              const val = Math.max(0, Number(e.target.value));
-                              setWoodInventory(current => current.map(x => x.id === item.id ? { ...x, available_stock: val } : x));
+                              void handleUpdateWoodStock(item, Number(e.target.value));
                             }}
                             className="w-16 bg-stone-50 border p-1 rounded font-mono font-bold text-[#593622] text-center"
                           />
@@ -1041,7 +1064,7 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                         </td>
                         <td className="py-2.5 px-3 text-center font-mono text-stone-500">{item.reserved_stock} {item.unit}</td>
                         <td className="py-2.5 px-3 text-right font-mono text-stone-900">₹{item.unit_cost}</td>
-                        <td className="py-2.5 px-4 text-stone-500 font-normal">{item.supplier || 'Timber Wholesalers'}</td>
+                        <td className="py-2.5 px-4 text-stone-500 font-normal">{item.supplier || '—'}</td>
                         <td className="py-2.5 px-3 text-center">
                           {isLow ? (
                             <span className="px-2 py-0.5 bg-red-50 text-red-800 border border-red-200 rounded-full text-[10px] font-black tracking-wide shrink-0 animate-pulse">
@@ -1057,11 +1080,9 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                           <button
                             type="button"
                             onClick={() => {
-                              if (confirm(`Remove ${item.name} from Master Wood Database?`)) {
-                                setWoodInventory(prev => prev.filter(x => x.id !== item.id));
-                              }
+                              void handleDeleteWoodItem(item);
                             }}
-                            className="p-1 text-stone-400 hover:text-red-700 transition"
+                            className="p-1 text-stone-400 hover:text-red-700 transition cursor-pointer"
                           >
                             <Trash2 size={13} />
                           </button>
@@ -1069,6 +1090,13 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
                       </tr>
                     );
                   })}
+                  {woodInventory.length === 0 && (
+                    <tr>
+                      <td colSpan={9} className="py-10 px-4 text-center text-stone-400 italic text-xs font-sans font-normal">
+                        No wood or board inventory records found. Add your first timber or sheet item using the form below.
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>

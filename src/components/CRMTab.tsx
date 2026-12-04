@@ -16,6 +16,23 @@ import {
   generateArticleNumber
 } from '../db/store';
 import { compareOrdersByArticleSerialDesc, resolveQuotationCustomer, compareCRMCustomersDesc } from '../utils';
+import {
+  DateRangeFilter,
+  DateRangePreset,
+  getDateFilterBounds,
+  getKolkataDateString,
+  getKolkataDaysAgoDateString,
+  isDateInBounds,
+  parseDateTimestampMs,
+} from './DateRangeFilter';
+import {
+  computeCustomerDirectoryMetrics,
+  CUSTOMER_DIRECTORY_FILTER_LABELS,
+  CustomerDirectoryFilter,
+  filterCustomersByDateRange,
+  getCustomerCreatedAt,
+  matchesCustomerDirectoryFilter,
+} from './crmCustomerDateFilter';
 import { recordClientTelemetryActivity } from '../db/firebaseService';
 import { auth } from '../db/firebase';
 import { 
@@ -94,7 +111,6 @@ import {
   Receipt,
   PieChart as PieChartIcon,
   Filter,
-  Crown,
   Info,
   Send,
   History,
@@ -778,13 +794,36 @@ export default function CRMTab({
   const [custSearch, setCustSearch] = React.useState('');
   const [quoteSearch, setQuoteSearch] = React.useState(() => initialSearchParams.get('qSearch') || '');
   const [custViewMode, setCustViewMode] = React.useState<'grid' | 'table'>('table');
-  const [custFilter, setCustFilter] = React.useState<'all' | 'active_leads' | 'repeat' | 'vip' | 'closed_won' | 'closed_lost'>('all');
+  const [custFilter, setCustFilter] = React.useState<CustomerDirectoryFilter>('all');
+  const handleSelectStatCardFilter = (nextFilter: CustomerDirectoryFilter) => {
+    if (custFilter === nextFilter) return;
+    setCustFilter(nextFilter);
+  };
   const [showFilterDrawer, setShowFilterDrawer] = React.useState(false);
   const [custSortBy, setCustSortBy] = React.useState<
     'recent_activity' | 'newest_registered' | 'id_desc' | 'name_asc' | 'budget_desc' | 'orders_desc' | 'revenue_desc'
   >('recent_activity');
   const [custPage, setCustPage] = React.useState(1);
   const [custPageSize, setCustPageSize] = React.useState<number>(10);
+
+  // Customers Directory Date Range Filter State (reusing shared Dashboard DateRangeFilter)
+  const [custDatePreset, setCustDatePreset] = React.useState<DateRangePreset>('all');
+  const [custCustomStartDate, setCustCustomStartDate] = React.useState<string>(() =>
+    getKolkataDaysAgoDateString(7)
+  );
+  const [custCustomEndDate, setCustCustomEndDate] = React.useState<string>(() =>
+    getKolkataDateString()
+  );
+  const [isCustDateLoading, setIsCustDateLoading] = React.useState<boolean>(false);
+
+  const handleCustPresetChange = (preset: DateRangePreset) => {
+    if (preset === custDatePreset) return;
+    setIsCustDateLoading(true);
+    setCustDatePreset(preset);
+    setTimeout(() => {
+      setIsCustDateLoading(false);
+    }, 200);
+  };
 
   // Advanced Filter Drawer States (11 operational criteria)
   const [advStatus, setAdvStatus] = React.useState<string>('all');
@@ -802,14 +841,11 @@ export default function CRMTab({
   const [advFollowUpStatus, setAdvFollowUpStatus] = React.useState<string>('all');
 
   // CRM Dashboard Compact Date Range Filter State
-  type DateRangePreset = 'today' | '7days' | '30days' | '4months' | 'currentmonth' | 'all' | 'custom';
   const [datePreset, setDatePreset] = React.useState<DateRangePreset>('currentmonth');
-  const [customStartDate, setCustomStartDate] = React.useState<string>(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 7);
-    return d.toISOString().split('T')[0];
-  });
-  const [customEndDate, setCustomEndDate] = React.useState<string>(() => new Date().toISOString().split('T')[0]);
+  const [customStartDate, setCustomStartDate] = React.useState<string>(() =>
+    getKolkataDaysAgoDateString(7)
+  );
+  const [customEndDate, setCustomEndDate] = React.useState<string>(() => getKolkataDateString());
   const [isFilterLoading, setIsFilterLoading] = React.useState<boolean>(false);
 
   const handlePresetChange = (preset: DateRangePreset) => {
@@ -819,91 +855,6 @@ export default function CRMTab({
     setTimeout(() => {
       setIsFilterLoading(false);
     }, 250);
-  };
-
-  const getDateFilterBounds = (
-    preset: DateRangePreset,
-    customStart?: string,
-    customEnd?: string
-  ): { startMs: number | null; endMs: number | null } => {
-    if (preset === 'all') return { startMs: null, endMs: null };
-
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-
-    if (preset === 'today') {
-      return { startMs: todayStart.getTime(), endMs: todayEnd.getTime() };
-    }
-
-    if (preset === '7days') {
-      const start = new Date(todayStart);
-      start.setDate(start.getDate() - 6);
-      return { startMs: start.getTime(), endMs: todayEnd.getTime() };
-    }
-
-    if (preset === '30days') {
-      const start = new Date(todayStart);
-      start.setDate(start.getDate() - 29);
-      return { startMs: start.getTime(), endMs: todayEnd.getTime() };
-    }
-
-    if (preset === '4months') {
-      const start = new Date(todayStart);
-      start.setMonth(start.getMonth() - 4);
-      return { startMs: start.getTime(), endMs: todayEnd.getTime() };
-    }
-
-    if (preset === 'currentmonth') {
-      const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-      return { startMs: start.getTime(), endMs: todayEnd.getTime() };
-    }
-
-    if (preset === 'custom') {
-      let startMs: number | null = null;
-      let endMs: number | null = null;
-      if (customStart) {
-        const s = new Date(customStart + 'T00:00:00');
-        if (!isNaN(s.getTime())) startMs = s.getTime();
-      }
-      if (customEnd) {
-        const e = new Date(customEnd + 'T23:59:59.999');
-        if (!isNaN(e.getTime())) endMs = e.getTime();
-      }
-      return { startMs, endMs };
-    }
-
-    return { startMs: null, endMs: null };
-  };
-
-  const isDateInBounds = (
-    dateStr?: string,
-    startMs?: number | null,
-    endMs?: number | null
-  ): boolean => {
-    if (startMs === null && endMs === null) return true;
-    if (!dateStr) return false;
-
-    let time: number | null = null;
-    const str = dateStr.trim();
-
-    if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
-      const datePart = str.split('T')[0];
-      const parts = datePart.split('-');
-      time = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 12, 0, 0).getTime();
-    } else if (/^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}/.test(str)) {
-      const parts = str.split(/[\/\-]/);
-      time = new Date(Number(parts[2]), Number(parts[1]) - 1, Number(parts[0]), 12, 0, 0).getTime();
-    } else {
-      const parsed = new Date(str).getTime();
-      if (!isNaN(parsed)) time = parsed;
-    }
-
-    if (time === null || isNaN(time)) return false;
-
-    if (startMs != null && time < startMs) return false;
-    if (endMs != null && time > endMs) return false;
-    return true;
   };
 
   const isAdmin = currentUser.role === 'admin';
@@ -2061,103 +2012,28 @@ export default function CRMTab({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [uniqueDirectoryCustomers]);
 
-  // 6 Statistic Cards + Segmentation Counts computed from unique customer IDs
-  const directoryMetrics = React.useMemo(() => {
-    const currNow = new Date();
-    const currYear = currNow.getFullYear();
-    const currMonth = currNow.getMonth();
-    const prevDate = new Date(currYear, currMonth - 1, 1);
-    const prevYear = prevDate.getFullYear();
-    const prevMonth = prevDate.getMonth();
+  // Customers scoped by active Customers tab Date Filter (based on creation timestamp in Asia/Kolkata)
+  const dateScopedCustomers = React.useMemo(
+    () =>
+      filterCustomersByDateRange(
+        uniqueDirectoryCustomers,
+        custDatePreset,
+        custCustomStartDate,
+        custCustomEndDate
+      ),
+    [uniqueDirectoryCustomers, custDatePreset, custCustomStartDate, custCustomEndDate]
+  );
 
-    let totalCustomersCount = uniqueDirectoryCustomers.length;
-    let newThisMonth = 0;
-    let newLastMonth = 0;
-    let beforeThisMonth = 0;
-    let activeLeads = 0;
-    let hotPipeline = 0;
-    let quotesSentCustomers = 0;
-    let quotesSentVolume = 0;
-    let closedWonCustomers = 0;
-    let closedLostCustomers = 0;
-    let repeatCustomers = 0;
-    let vipCustomers = 0;
-    let latestSyncMs = 0;
-
-    for (const cust of uniqueDirectoryCustomers) {
-      const meta = customerMetaMap.get(cust.id);
-      if (!meta) continue;
-
-      if (meta.lastActivityMs > latestSyncMs) {
-        latestSyncMs = meta.lastActivityMs;
-      }
-
-      const createdMs = parseTimestampMs(cust.created_at);
-      if (createdMs > 0) {
-        const cd = new Date(createdMs);
-        const cy = cd.getFullYear();
-        const cm = cd.getMonth();
-        if (cy === currYear && cm === currMonth) {
-          newThisMonth += 1;
-        } else {
-          beforeThisMonth += 1;
-          if (cy === prevYear && cm === prevMonth) {
-            newLastMonth += 1;
-          }
-        }
-      }
-
-      if (meta.isPreConversion) activeLeads += 1;
-      if (meta.isHotLead) hotPipeline += 1;
-      if (meta.hasSentQuote) {
-        quotesSentCustomers += 1;
-        quotesSentVolume += meta.sentQuotesVolume;
-      }
-      if (meta.isClosedWon) closedWonCustomers += 1;
-      if (meta.isClosedLost) closedLostCustomers += 1;
-      if (meta.isRepeat) repeatCustomers += 1;
-      if (meta.isVip) vipCustomers += 1;
-    }
-
-    const totalDeltaPct =
-      beforeThisMonth > 0
-        ? Math.round((newThisMonth / beforeThisMonth) * 1000) / 10
-        : newThisMonth > 0
-        ? 100
-        : 0;
-
-    const monthlyDeltaPct =
-      newLastMonth > 0
-        ? Math.round(((newThisMonth - newLastMonth) / newLastMonth) * 1000) / 10
-        : newThisMonth > 0
-        ? 100
-        : 0;
-
-    const conversionRatePct =
-      totalCustomersCount > 0 ? Math.round((closedWonCustomers / totalCustomersCount) * 100) : 0;
-
-    const repeatRatePct =
-      totalCustomersCount > 0 ? ((repeatCustomers / totalCustomersCount) * 100).toFixed(1) : '0.0';
-
-    return {
-      totalCustomers: totalCustomersCount,
-      totalDeltaPct,
-      newThisMonth,
-      newLastMonth,
-      monthlyDeltaPct,
-      activeLeads,
-      hotPipeline,
-      quotesSentCustomers,
-      quotesSentVolume,
-      closedWonCustomers,
-      conversionRatePct,
-      repeatCustomers,
-      repeatRatePct,
-      vipCustomers,
-      closedLostCustomers,
-      latestSyncMs,
-    };
-  }, [uniqueDirectoryCustomers, customerMetaMap]);
+  // 6 Statistic Cards + Segmentation Counts computed dynamically for the selected date range
+  const directoryMetrics = React.useMemo(
+    () =>
+      computeCustomerDirectoryMetrics(
+        uniqueDirectoryCustomers,
+        dateScopedCustomers,
+        customerMetaMap
+      ),
+    [uniqueDirectoryCustomers, dateScopedCustomers, customerMetaMap]
+  );
 
   const activeAdvancedFilterCount = React.useMemo(() => {
     let count = 0;
@@ -2215,7 +2091,7 @@ export default function CRMTab({
         ? getDateFilterBounds(advRegDatePreset as DateRangePreset, advRegStartDate, advRegEndDate)
         : { startMs: null, endMs: null };
 
-    return uniqueDirectoryCustomers
+    return dateScopedCustomers
       .filter(c => {
         const meta = customerMetaMap.get(c.id);
         if (!meta) return false;
@@ -2235,12 +2111,8 @@ export default function CRMTab({
           if (!matchesSearch) return false;
         }
 
-        // 2. Segmentation tab filter
-        if (custFilter === 'active_leads' && !meta.isPreConversion) return false;
-        if (custFilter === 'repeat' && !meta.isRepeat) return false;
-        if (custFilter === 'vip' && !meta.isVip) return false;
-        if (custFilter === 'closed_won' && !meta.isClosedWon) return false;
-        if (custFilter === 'closed_lost' && !meta.isClosedLost) return false;
+        // 2. Shared statistics card & category tab filter
+        if (!matchesCustomerDirectoryFilter(c, meta, custFilter)) return false;
 
         // 3. Advanced Filter: Journey Status
         if (advStatus !== 'all' && meta.journeyStatus !== advStatus) return false;
@@ -2280,7 +2152,7 @@ export default function CRMTab({
 
         // 9. Advanced Filter: Registration Date
         if (advRegDatePreset !== 'all') {
-          if (!isDateInBounds(c.created_at, regBounds.startMs, regBounds.endMs)) return false;
+          if (!isDateInBounds(getCustomerCreatedAt(c), regBounds.startMs, regBounds.endMs)) return false;
         }
 
         // 10. Advanced Filter: Product Requirement
@@ -2318,7 +2190,9 @@ export default function CRMTab({
             return compareCRMCustomersDesc(a, b);
           }
           case 'newest_registered': {
-            const diff = parseTimestampMs(b.created_at) - parseTimestampMs(a.created_at);
+            const bMs = parseDateTimestampMs(getCustomerCreatedAt(b)) || 0;
+            const aMs = parseDateTimestampMs(getCustomerCreatedAt(a)) || 0;
+            const diff = bMs - aMs;
             if (diff !== 0) return diff;
             return compareCRMCustomersDesc(a, b);
           }
@@ -2336,7 +2210,7 @@ export default function CRMTab({
         }
       });
   }, [
-    uniqueDirectoryCustomers,
+    dateScopedCustomers,
     customerMetaMap,
     custSearch,
     custFilter,
@@ -2356,10 +2230,13 @@ export default function CRMTab({
     custSortBy,
   ]);
 
-  // Reset pagination to page 1 when search, filters, or sort changes
+  // Reset pagination to page 1 when date range, search, filters, or sort changes
   React.useEffect(() => {
     setCustPage(1);
   }, [
+    custDatePreset,
+    custCustomStartDate,
+    custCustomEndDate,
     custSearch,
     custFilter,
     advStatus,
@@ -2452,7 +2329,14 @@ export default function CRMTab({
       const lastActStr = meta?.lastActivityMs
         ? new Date(meta.lastActivityMs).toLocaleString('en-IN')
         : '';
-      const regStr = cust.created_at ? formatToDDMMYYYY(cust.created_at) : '';
+      const rawCreatedAt = getCustomerCreatedAt(cust);
+      const createdIso =
+        typeof rawCreatedAt === 'string'
+          ? rawCreatedAt
+          : rawCreatedAt instanceof Date
+          ? rawCreatedAt.toISOString()
+          : '';
+      const regStr = createdIso ? formatToDDMMYYYY(createdIso) : '';
 
       return [
         cust.id,
@@ -3138,7 +3022,7 @@ export default function CRMTab({
           <div className="text-[11px] font-medium text-stone-500 flex items-center gap-2 shrink-0">
             <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
             <span>
-              Directory live ({directoryMetrics.totalCustomers.toLocaleString('en-IN')} records)
+              Directory live ({uniqueDirectoryCustomers.length.toLocaleString('en-IN')} records)
             </span>
           </div>
         </div>
@@ -3345,7 +3229,7 @@ export default function CRMTab({
                               <Cell key={`cell-${index}`} fill={entry.color} />
                             ))}
                           </Pie>
-                          <Tooltip formatter={(val: number) => [`${val} lead(s)`, 'Count']} />
+                          <Tooltip formatter={(val) => [`${val ?? 0} lead(s)`, 'Count']} />
                         </PieChart>
                       </ResponsiveContainer>
                     </div>
@@ -3468,7 +3352,7 @@ export default function CRMTab({
                   <BarChart data={revenueTrendData}>
                     <XAxis dataKey="name" fontSize={10} tickLine={false} />
                     <YAxis fontSize={10} tickLine={false} />
-                    <Tooltip formatter={(value) => `₹${value.toLocaleString()}`} />
+                    <Tooltip formatter={(value) => `₹${typeof value === 'number' ? value.toLocaleString() : String(value ?? 0)}`} />
                     <Bar dataKey="revenue" fill="#d97706" radius={[4, 4, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
@@ -3580,11 +3464,37 @@ export default function CRMTab({
                 exit={{ opacity: 0 }}
                 className="space-y-4"
               >
+                {/* Date Filter Bar (Same component & design as Dashboard) */}
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <DateRangeFilter
+                    value={custDatePreset}
+                    onChange={handleCustPresetChange}
+                    customStartDate={custCustomStartDate}
+                    onCustomStartDateChange={setCustCustomStartDate}
+                    customEndDate={custCustomEndDate}
+                    onCustomEndDateChange={setCustCustomEndDate}
+                  />
+                </div>
+
+                <div
+                  className={`space-y-4 transition-opacity duration-200 ${
+                    isCustDateLoading ? 'opacity-50 pointer-events-none' : 'opacity-100'
+                  }`}
+                >
                 {/* 1. Six Statistic Cards Row */}
                 <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3.5">
                   {/* Card 1: Total Customers */}
-                  <div className="bg-white border border-stone-200/90 rounded-2xl p-4 shadow-xs flex flex-col justify-between">
-                    <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={custFilter === 'all'}
+                    onClick={() => handleSelectStatCardFilter('all')}
+                    className={`rounded-2xl p-4 flex flex-col justify-between text-left w-full cursor-pointer transition-all duration-150 active:scale-[0.99] border ${
+                      custFilter === 'all'
+                        ? 'bg-[#fdfbf8] border-[#4a2c1b] ring-2 ring-[#4a2c1b]/15 shadow-sm'
+                        : 'bg-white border-stone-200/90 shadow-xs hover:-translate-y-0.5 hover:shadow-md hover:border-[#4a2c1b]/40'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 w-full">
                       <span className="text-xs font-semibold text-stone-500 whitespace-nowrap">Total Customers</span>
                       <span className="w-7 h-7 rounded-lg bg-[#f4ece6] text-[#593622] flex items-center justify-center shrink-0">
                         <Users size={14} />
@@ -3599,11 +3509,20 @@ export default function CRMTab({
                         <span>+{directoryMetrics.totalDeltaPct}% this month</span>
                       </p>
                     </div>
-                  </div>
+                  </button>
 
                   {/* Card 2: New This Month */}
-                  <div className="bg-white border border-stone-200/90 rounded-2xl p-4 shadow-xs flex flex-col justify-between">
-                    <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={custFilter === 'new_this_month'}
+                    onClick={() => handleSelectStatCardFilter('new_this_month')}
+                    className={`rounded-2xl p-4 flex flex-col justify-between text-left w-full cursor-pointer transition-all duration-150 active:scale-[0.99] border ${
+                      custFilter === 'new_this_month'
+                        ? 'bg-amber-50/40 border-amber-500 ring-2 ring-amber-500/20 shadow-sm'
+                        : 'bg-white border-stone-200/90 shadow-xs hover:-translate-y-0.5 hover:shadow-md hover:border-amber-400/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 w-full">
                       <span className="text-xs font-semibold text-stone-500 whitespace-nowrap">New This Month</span>
                       <span className="w-7 h-7 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
                         <Calendar size={14} />
@@ -3617,11 +3536,20 @@ export default function CRMTab({
                         {directoryMetrics.monthlyDeltaPct >= 0 ? `+${directoryMetrics.monthlyDeltaPct}%` : `${directoryMetrics.monthlyDeltaPct}%`} vs last mo ({directoryMetrics.newLastMonth})
                       </p>
                     </div>
-                  </div>
+                  </button>
 
                   {/* Card 3: Active Leads */}
-                  <div className="bg-white border border-stone-200/90 rounded-2xl p-4 shadow-xs flex flex-col justify-between">
-                    <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={custFilter === 'active_leads'}
+                    onClick={() => handleSelectStatCardFilter('active_leads')}
+                    className={`rounded-2xl p-4 flex flex-col justify-between text-left w-full cursor-pointer transition-all duration-150 active:scale-[0.99] border ${
+                      custFilter === 'active_leads'
+                        ? 'bg-orange-50/40 border-[#e05e00] ring-2 ring-[#e05e00]/20 shadow-sm'
+                        : 'bg-white border-stone-200/90 shadow-xs hover:-translate-y-0.5 hover:shadow-md hover:border-[#e05e00]/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 w-full">
                       <span className="text-xs font-semibold text-stone-500 whitespace-nowrap">Active Leads</span>
                       <span className="w-7 h-7 rounded-lg bg-orange-50 text-[#e05e00] flex items-center justify-center shrink-0">
                         <Clock size={14} />
@@ -3636,11 +3564,20 @@ export default function CRMTab({
                         <span>{directoryMetrics.hotPipeline} hot pipeline</span>
                       </p>
                     </div>
-                  </div>
+                  </button>
 
                   {/* Card 4: Quotes Sent */}
-                  <div className="bg-white border border-stone-200/90 rounded-2xl p-4 shadow-xs flex flex-col justify-between">
-                    <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={custFilter === 'quotes_sent'}
+                    onClick={() => handleSelectStatCardFilter('quotes_sent')}
+                    className={`rounded-2xl p-4 flex flex-col justify-between text-left w-full cursor-pointer transition-all duration-150 active:scale-[0.99] border ${
+                      custFilter === 'quotes_sent'
+                        ? 'bg-blue-50/40 border-blue-600 ring-2 ring-blue-600/20 shadow-sm'
+                        : 'bg-white border-stone-200/90 shadow-xs hover:-translate-y-0.5 hover:shadow-md hover:border-blue-400/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 w-full">
                       <span className="text-xs font-semibold text-stone-500 whitespace-nowrap">Quotes Sent</span>
                       <span className="w-7 h-7 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
                         <FileText size={14} />
@@ -3656,11 +3593,20 @@ export default function CRMTab({
                           : `₹${directoryMetrics.quotesSentVolume.toLocaleString('en-IN')} volume`}
                       </p>
                     </div>
-                  </div>
+                  </button>
 
                   {/* Card 5: Closed Won */}
-                  <div className="bg-white border border-stone-200/90 rounded-2xl p-4 shadow-xs flex flex-col justify-between">
-                    <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={custFilter === 'closed_won'}
+                    onClick={() => handleSelectStatCardFilter('closed_won')}
+                    className={`rounded-2xl p-4 flex flex-col justify-between text-left w-full cursor-pointer transition-all duration-150 active:scale-[0.99] border ${
+                      custFilter === 'closed_won'
+                        ? 'bg-emerald-50/40 border-emerald-600 ring-2 ring-emerald-600/20 shadow-sm'
+                        : 'bg-white border-stone-200/90 shadow-xs hover:-translate-y-0.5 hover:shadow-md hover:border-emerald-400/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 w-full">
                       <span className="text-xs font-semibold text-stone-500 whitespace-nowrap">Closed Won</span>
                       <span className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
                         <CheckCircle size={14} />
@@ -3674,11 +3620,20 @@ export default function CRMTab({
                         {directoryMetrics.conversionRatePct}% conversion
                       </p>
                     </div>
-                  </div>
+                  </button>
 
                   {/* Card 6: Repeat Customers */}
-                  <div className="bg-white border border-stone-200/90 rounded-2xl p-4 shadow-xs flex flex-col justify-between">
-                    <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={custFilter === 'repeat'}
+                    onClick={() => handleSelectStatCardFilter('repeat')}
+                    className={`rounded-2xl p-4 flex flex-col justify-between text-left w-full cursor-pointer transition-all duration-150 active:scale-[0.99] border ${
+                      custFilter === 'repeat'
+                        ? 'bg-purple-50/40 border-purple-600 ring-2 ring-purple-600/20 shadow-sm'
+                        : 'bg-white border-stone-200/90 shadow-xs hover:-translate-y-0.5 hover:shadow-md hover:border-purple-400/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 w-full">
                       <span className="text-xs font-semibold text-stone-500 whitespace-nowrap">Repeat Customers</span>
                       <span className="w-7 h-7 rounded-lg bg-purple-50 text-purple-600 flex items-center justify-center shrink-0">
                         <RefreshCw size={14} />
@@ -3692,12 +3647,12 @@ export default function CRMTab({
                         {directoryMetrics.repeatRatePct}% of total
                       </p>
                     </div>
-                  </div>
+                  </button>
                 </div>
 
                 {/* 2. Customer Segmentation Tabs Row */}
                 <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
-                  {[
+                  {([
                     {
                       id: 'all',
                       label: 'All Customers',
@@ -3713,20 +3668,6 @@ export default function CRMTab({
                       inactiveBadgeClass: 'bg-stone-100 text-stone-600',
                     },
                     {
-                      id: 'repeat',
-                      label: 'Repeat Customers',
-                      count: directoryMetrics.repeatCustomers,
-                      badgeClass: 'bg-white/20 text-white',
-                      inactiveBadgeClass: 'bg-stone-100 text-stone-600',
-                    },
-                    {
-                      id: 'vip',
-                      label: 'VIP Clients',
-                      count: directoryMetrics.vipCustomers,
-                      badgeClass: 'bg-amber-400 text-stone-950',
-                      inactiveBadgeClass: 'bg-amber-50 text-amber-800 border border-amber-200/70',
-                    },
-                    {
                       id: 'closed_won',
                       label: 'Closed Won',
                       count: directoryMetrics.closedWonCustomers,
@@ -3740,13 +3681,13 @@ export default function CRMTab({
                       badgeClass: 'bg-rose-500 text-white',
                       inactiveBadgeClass: 'bg-rose-50 text-rose-700 border border-rose-200/70',
                     },
-                  ].map((seg) => {
+                  ] as const).map((seg) => {
                     const isActiveSeg = custFilter === seg.id;
                     return (
                       <button
                         key={seg.id}
                         type="button"
-                        onClick={() => setCustFilter(seg.id as any)}
+                        onClick={() => setCustFilter(seg.id)}
                         className={`whitespace-nowrap shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition cursor-pointer border ${
                           isActiveSeg
                             ? 'bg-[#4a2c1b] border-[#4a2c1b] text-white shadow-xs'
@@ -3874,7 +3815,7 @@ export default function CRMTab({
                         <span className="font-bold text-stone-500 uppercase text-[10px]">Active Filters:</span>
                         {custFilter !== 'all' && (
                           <span className="bg-[#f4ece6] text-[#4a2c1b] px-2 py-0.5 rounded-md font-semibold">
-                            Segment: {custFilter.replace('_', ' ')}
+                            Filter: {CUSTOMER_DIRECTORY_FILTER_LABELS[custFilter]}
                           </span>
                         )}
                         {advStatus !== 'all' && (
@@ -4000,20 +3941,12 @@ export default function CRMTab({
                                     {cust.id}
                                   </td>
 
-                                  {/* Full Name + subtle VIP / Repeat tag */}
+                                  {/* Full Name */}
                                   <td className="py-3.5 px-4 whitespace-nowrap">
                                     <div className="flex items-center gap-1.5">
                                       <span className="font-bold text-stone-900 group-hover:text-[#4a2c1b] transition">
                                         {cust.name || 'Unnamed Client'}
                                       </span>
-                                      {meta?.isVip && (
-                                        <span
-                                          title="VIP Client (2+ Orders or Revenue > ₹2,00,000)"
-                                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200/80 text-[9px] font-bold"
-                                        >
-                                          <Crown size={9} /> VIP
-                                        </span>
-                                      )}
                                     </div>
                                     {(meta?.orderCount || 0) > 0 && (
                                       <span className="text-[10px] text-stone-400 font-medium block mt-0.5 tabular-nums">
@@ -4186,11 +4119,6 @@ export default function CRMTab({
                                   <span className="bg-[#f4ece6] text-[#4a2c1b] px-2 py-0.5 rounded-md font-mono tabular-nums">
                                     {meta?.orderCount || 0} {(meta?.orderCount || 0) === 1 ? 'order' : 'orders'}
                                   </span>
-                                  {meta?.isVip && (
-                                    <span className="bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded-md">
-                                      VIP
-                                    </span>
-                                  )}
                                   {meta?.hasPendingPayment && (
                                     <span className="bg-rose-50 text-rose-600 px-2 py-0.5 rounded-md font-mono tabular-nums">
                                       Due ₹{meta.balanceDue.toLocaleString('en-IN')}
@@ -4283,7 +4211,16 @@ export default function CRMTab({
                           : 'Try adjusting or clearing your active search and Filter Drawer selections.'}
                       </p>
                     </div>
-                    <div className="flex items-center justify-center gap-2.5 pt-2">
+                    <div className="flex items-center justify-center gap-2.5 pt-2 flex-wrap">
+                      {custDatePreset !== 'all' && (
+                        <button
+                          type="button"
+                          onClick={() => handleCustPresetChange('all')}
+                          className="bg-stone-100 hover:bg-stone-200 text-stone-800 px-4 py-2 rounded-xl text-xs font-bold cursor-pointer transition"
+                        >
+                          Show All Time
+                        </button>
+                      )}
                       {(activeAdvancedFilterCount > 0 || custFilter !== 'all' || custSearch.trim() !== '') && (
                         <button
                           type="button"
@@ -4305,6 +4242,7 @@ export default function CRMTab({
                     </div>
                   </div>
                 )}
+                </div>
 
                 {/* Advanced Filter Drawer (Slide-over) */}
                 {showFilterDrawer && (
@@ -4322,7 +4260,7 @@ export default function CRMTab({
                           <div>
                             <h3 className="text-sm font-black text-stone-900">Filter Customers</h3>
                             <p className="text-[11px] text-stone-500">
-                              {filteredCustomersList.length} matching of {uniqueDirectoryCustomers.length} unique customers
+                              {filteredCustomersList.length} matching of {dateScopedCustomers.length} customer{dateScopedCustomers.length === 1 ? '' : 's'}
                             </p>
                           </div>
                         </div>
