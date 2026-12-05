@@ -37,7 +37,12 @@ import {
   computeCNCDashboardMetrics,
   deduplicateCNCJobs,
 } from './cncDashboardDateFilter';
-import { getKolkataDateParts, getKolkataDateString } from './DateRangeFilter';
+import {
+  CNC_QUEUE_DATE_OPTIONS,
+  CNCQueueDatePreset,
+  matchesQueueDateAndTimeFilter,
+} from './cncQueueDateTimeFilter';
+import { getKolkataDateParts, getKolkataDateString, parseDateTimestampMs } from './DateRangeFilter';
 import {
   CNC_MACHINES,
   CNC_MATERIAL_OPTIONS,
@@ -298,6 +303,12 @@ export default function CNCWorkshopTab({
   // Search & Filter States
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [queueDatePreset, setQueueDatePreset] = useState<CNCQueueDatePreset>('all');
+  const [queueCustomStart, setQueueCustomStart] = useState<string>('');
+  const [queueCustomEnd, setQueueCustomEnd] = useState<string>('');
+  const [queueStartTime, setQueueStartTime] = useState<string>('');
+  const [queueEndTime, setQueueEndTime] = useState<string>('');
+  const [isQueueTimeFilterOpen, setIsQueueTimeFilterOpen] = useState<boolean>(false);
   const [cncDatePreset, setCncDatePreset] = useState<CNCDashboardDatePreset>('today');
   const [cncCustomStart, setCncCustomStart] = useState<string>(() => getKolkataDateString());
   const [cncCustomEnd, setCncCustomEnd] = useState<string>(() => getKolkataDateString());
@@ -409,6 +420,11 @@ export default function CNCWorkshopTab({
 
   // Quick Files modal state for viewing/uploading files directly from Job Queue
   const [quickFilesModalJob, setQuickFilesModalJob] = useState<CNCJob | null>(null);
+
+  const handleOpenQuickFilesModal = (targetJob?: CNCJob | null) => {
+    if (!targetJob || !targetJob.id) return;
+    setQuickFilesModalJob(targetJob);
+  };
 
   // Mobile expandable card state for Job Queue
   const [expandedJobIds, setExpandedJobIds] = useState<Set<string>>(new Set());
@@ -582,12 +598,15 @@ export default function CNCWorkshopTab({
     pendingQueueOrders.forEach(ord => {
       const alreadyHasJob = cncJobs.some(j => j.order_id === ord.id);
       if (!alreadyHasJob) {
+        const createdMs = ord.created_at ? parseDateTimestampMs(ord.created_at) : null;
         items.push({
           id: `pending_ord_${ord.id}`,
           article_no: ord.article_no || 'ORD-CNC',
           customer_name: customerMap.get(ord.customer_id)?.name || '',
           jobName: '',
-          job_date: ord.created_at ? getLocalDateYYYYMMDD(new Date(ord.created_at)) : getLocalDateYYYYMMDD(),
+          job_date: ord.created_at
+            ? (createdMs !== null ? getKolkataDateString(new Date(createdMs)) : '')
+            : getKolkataDateString(),
           job_type: (ord.cnc_job_type as any) || 'Carving',
           machine_name: 'Small',
           tool_name: ord.cnc_tool_used || '2mm Taper',
@@ -609,7 +628,66 @@ export default function CNCWorkshopTab({
     return items;
   }, [scopedCncJobs, cncJobs, pendingQueueOrders, orders, customerMap]);
 
-  // Filtered queue items based on search and statusFilter
+  // Filtered queue items based on search, Date & Time filter, and statusFilter
+  const hasActiveQueueFilters = Boolean(
+    searchTerm.trim() ||
+      statusFilter !== 'all' ||
+      queueDatePreset !== 'all' ||
+      queueCustomStart ||
+      queueCustomEnd ||
+      queueStartTime ||
+      queueEndTime
+  );
+
+  const handleClearQueueFilters = () => {
+    setSearchTerm('');
+    setStatusFilter('all');
+    setQueueDatePreset('all');
+    setQueueCustomStart('');
+    setQueueCustomEnd('');
+    setQueueStartTime('');
+    setQueueEndTime('');
+    setIsQueueTimeFilterOpen(false);
+  };
+
+  const handleQueueDatePresetChange = (nextPreset: CNCQueueDatePreset) => {
+    setQueueDatePreset(nextPreset);
+    if (nextPreset !== 'custom') {
+      setQueueCustomStart('');
+      setQueueCustomEnd('');
+    }
+  };
+
+  const handleQueueCustomStartChange = (nextStart: string) => {
+    setQueueCustomStart(nextStart);
+    if (nextStart && queueCustomEnd && queueCustomEnd < nextStart) {
+      setQueueCustomEnd(nextStart);
+    }
+  };
+
+  const handleQueueCustomEndChange = (nextEnd: string) => {
+    if (nextEnd && queueCustomStart && nextEnd < queueCustomStart) {
+      setQueueCustomEnd(queueCustomStart);
+      return;
+    }
+    setQueueCustomEnd(nextEnd);
+  };
+
+  const handleQueueStartTimeChange = (nextStartTime: string) => {
+    setQueueStartTime(nextStartTime);
+    if (nextStartTime && queueEndTime && queueEndTime < nextStartTime) {
+      setQueueEndTime(nextStartTime);
+    }
+  };
+
+  const handleQueueEndTimeChange = (nextEndTime: string) => {
+    if (nextEndTime && queueStartTime && nextEndTime < queueStartTime) {
+      setQueueEndTime(queueStartTime);
+      return;
+    }
+    setQueueEndTime(nextEndTime);
+  };
+
   const filteredQueueItems = useMemo(() => {
     return queueItems.filter(item => {
       const q = searchTerm.toLowerCase();
@@ -629,9 +707,26 @@ export default function CNCWorkshopTab({
         (statusFilter === 'In Progress' && item.status === 'In Progress') ||
         (statusFilter === 'Completed' && item.status === 'Completed');
 
-      return matchSearch && matchStatus;
+      const matchDateTime = matchesQueueDateAndTimeFilter(item, {
+        datePreset: queueDatePreset,
+        customStartDate: queueCustomStart,
+        customEndDate: queueCustomEnd,
+        startTime: queueStartTime,
+        endTime: queueEndTime,
+      });
+
+      return matchSearch && matchStatus && matchDateTime;
     }).sort((a, b) => (b.job_date || '').localeCompare(a.job_date || ''));
-  }, [queueItems, searchTerm, statusFilter]);
+  }, [
+    queueItems,
+    searchTerm,
+    statusFilter,
+    queueDatePreset,
+    queueCustomStart,
+    queueCustomEnd,
+    queueStartTime,
+    queueEndTime,
+  ]);
 
   // Orders that have CNC requirements or logs
   const cncEligibleOrders = useMemo(() => {
@@ -647,7 +742,7 @@ export default function CNCWorkshopTab({
 
   // Calculate high-level Workshop Metrics (for Current Month Financial Progress & legacy references)
   const metrics = useMemo(() => {
-    const dedupedJobs = deduplicateCNCJobs(cncJobs);
+    const dedupedJobs: CNCJob[] = deduplicateCNCJobs(cncJobs);
     const totalJobs = dedupedJobs.length;
     const queuedJobs = dedupedJobs.filter((j: CNCJob) => j.status === 'Queued' || j.status === 'Pending').length;
     const inProgressJobs = dedupedJobs.filter((j: CNCJob) => j.status === 'In Progress').length;
@@ -3164,43 +3259,190 @@ export default function CNCWorkshopTab({
       {/* SUB-VIEW 2: JOB QUEUE */}
       {activeSubTab === 'queue' && (
         <div className="space-y-3 sm:space-y-4">
-          {/* Desktop Filter & Action Bar (Unchanged) */}
-          <div className="hidden md:flex bg-white p-4 rounded-2xl border border-stone-200 shadow-2xs items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="relative">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" size={15} />
-                <input
-                  type="text"
-                  placeholder="Search Job Name, Machine, Tool, Operator..."
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  className="pl-9 pr-3 py-2 bg-stone-50 border border-stone-200 rounded-xl text-xs w-64 md:w-72 focus:bg-white focus:outline-none focus:ring-1 focus:ring-teal-700"
-                />
+          {/* Desktop Filter & Action Bar */}
+          <div className="hidden md:block bg-white p-4 rounded-2xl border border-stone-200 shadow-2xs space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="relative">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" size={15} />
+                  <input
+                    type="text"
+                    placeholder="Search Job Name, Machine, Tool, Operator..."
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                    className="pl-9 pr-3 py-2 bg-stone-50 border border-stone-200 rounded-xl text-xs w-60 lg:w-68 focus:bg-white focus:outline-none focus:ring-1 focus:ring-teal-700"
+                  />
+                </div>
+
+                {/* Date & Time Filter (immediately to the left of All Statuses) */}
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex items-center">
+                    <Calendar
+                      size={13}
+                      className={`absolute left-2.5 pointer-events-none ${
+                        queueDatePreset !== 'all' ? 'text-[#115e59]' : 'text-stone-400'
+                      }`}
+                    />
+                    <select
+                      aria-label="Filter Job Queue by Date"
+                      value={queueDatePreset}
+                      onChange={(e) =>
+                        handleQueueDatePresetChange(e.target.value as CNCQueueDatePreset)
+                      }
+                      className={`pl-7 pr-3 py-2 border rounded-xl text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-teal-700 cursor-pointer ${
+                        queueDatePreset !== 'all'
+                          ? 'bg-teal-50 border-teal-300 text-[#115e59]'
+                          : 'bg-stone-50 border-stone-200 text-stone-700 focus:bg-white'
+                      }`}
+                    >
+                      {CNC_QUEUE_DATE_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsQueueTimeFilterOpen((prev) => !prev)}
+                    aria-expanded={isQueueTimeFilterOpen || Boolean(queueStartTime || queueEndTime)}
+                    className={`px-2.5 py-2 border rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+                      queueStartTime || queueEndTime
+                        ? 'bg-teal-50 border-teal-300 text-[#115e59]'
+                        : isQueueTimeFilterOpen
+                        ? 'bg-stone-100 border-stone-300 text-stone-800'
+                        : 'bg-stone-50 border-stone-200 text-stone-700 hover:bg-stone-100'
+                    }`}
+                    title="Filter Job Queue by Start Time & End Time"
+                  >
+                    <Clock size={13} />
+                    <span>
+                      {queueStartTime || queueEndTime
+                        ? `${queueStartTime || '00:00'}–${queueEndTime || '23:59'}`
+                        : 'Time'}
+                    </span>
+                  </button>
+                </div>
+
+                <select
+                  aria-label="Filter Job Queue by Status"
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl text-xs font-semibold text-stone-700 focus:bg-white focus:outline-none"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="Queued">Queued</option>
+                  <option value="In Progress">In Progress</option>
+                  <option value="Completed">Completed</option>
+                </select>
+
+                {hasActiveQueueFilters && (
+                  <button
+                    type="button"
+                    onClick={handleClearQueueFilters}
+                    className="px-2.5 py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 border border-stone-200 rounded-xl text-xs font-bold inline-flex items-center gap-1 transition cursor-pointer"
+                  >
+                    <RotateCcw size={12} />
+                    <span>Clear Filters</span>
+                  </button>
+                )}
+
+                <div className="text-xs font-medium text-stone-500">
+                  Total in Queue: <span className="font-bold text-teal-800">{filteredQueueItems.length}</span>
+                </div>
               </div>
 
-              <select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl text-xs font-semibold text-stone-700 focus:bg-white focus:outline-none"
+              <button
+                onClick={() => handleOpenNewJobModal()}
+                className="px-4 py-2 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs shrink-0"
               >
-                <option value="all">All Statuses</option>
-                <option value="Queued">Queued</option>
-                <option value="In Progress">In Progress</option>
-                <option value="Completed">Completed</option>
-              </select>
-
-              <div className="text-xs font-medium text-stone-500">
-                Total in Queue: <span className="font-bold text-teal-800">{filteredQueueItems.length}</span>
-              </div>
+                <Plus size={14} />
+                <span>Record New CNC Job</span>
+              </button>
             </div>
 
-            <button
-              onClick={() => handleOpenNewJobModal()}
-              className="px-4 py-2 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs self-start sm:self-auto"
-            >
-              <Plus size={14} />
-              <span>Record New CNC Job</span>
-            </button>
+            {/* Expandable Custom Date Range & Start/End Time Row */}
+            {(queueDatePreset === 'custom' || isQueueTimeFilterOpen || Boolean(queueStartTime || queueEndTime)) && (
+              <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  {queueDatePreset === 'custom' && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="flex items-center gap-1.5 text-xs">
+                        <span className="font-semibold text-stone-600">Start Date:</span>
+                        <input
+                          type="date"
+                          aria-label="Job Queue custom start date"
+                          value={queueCustomStart}
+                          onChange={(e) => handleQueueCustomStartChange(e.target.value)}
+                          className="px-2.5 py-1.5 bg-stone-50 border border-stone-200 rounded-xl text-xs font-semibold text-stone-800 focus:bg-white focus:outline-none focus:ring-1 focus:ring-teal-700"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1.5 text-xs">
+                        <span className="font-semibold text-stone-600">End Date:</span>
+                        <input
+                          type="date"
+                          aria-label="Job Queue custom end date"
+                          value={queueCustomEnd}
+                          min={queueCustomStart || undefined}
+                          onChange={(e) => handleQueueCustomEndChange(e.target.value)}
+                          className="px-2.5 py-1.5 bg-stone-50 border border-stone-200 rounded-xl text-xs font-semibold text-stone-800 focus:bg-white focus:outline-none focus:ring-1 focus:ring-teal-700"
+                        />
+                      </label>
+                    </div>
+                  )}
+
+                  {(isQueueTimeFilterOpen || Boolean(queueStartTime || queueEndTime)) && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="flex items-center gap-1.5 text-xs">
+                        <span className="font-semibold text-stone-600">Start Time:</span>
+                        <input
+                          type="time"
+                          aria-label="Job Queue start time"
+                          value={queueStartTime}
+                          onChange={(e) => handleQueueStartTimeChange(e.target.value)}
+                          className="px-2.5 py-1.5 bg-stone-50 border border-stone-200 rounded-xl text-xs font-semibold text-stone-800 focus:bg-white focus:outline-none focus:ring-1 focus:ring-teal-700"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1.5 text-xs">
+                        <span className="font-semibold text-stone-600">End Time:</span>
+                        <input
+                          type="time"
+                          aria-label="Job Queue end time"
+                          value={queueEndTime}
+                          min={queueStartTime || undefined}
+                          onChange={(e) => handleQueueEndTimeChange(e.target.value)}
+                          className="px-2.5 py-1.5 bg-stone-50 border border-stone-200 rounded-xl text-xs font-semibold text-stone-800 focus:bg-white focus:outline-none focus:ring-1 focus:ring-teal-700"
+                        />
+                      </label>
+                      {(queueStartTime || queueEndTime) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQueueStartTime('');
+                            setQueueEndTime('');
+                          }}
+                          className="px-2 py-1 text-[11px] font-semibold text-stone-500 hover:text-stone-800 bg-stone-100 rounded-lg cursor-pointer"
+                        >
+                          Clear Time
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {isQueueTimeFilterOpen && (
+                  <button
+                    type="button"
+                    onClick={() => setIsQueueTimeFilterOpen(false)}
+                    className="px-2.5 py-1 text-[11px] font-semibold text-stone-500 hover:text-stone-800 bg-stone-100 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <X size={12} />
+                    <span>Hide Time</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Mobile Compact Search & Filter Strip */}
@@ -3228,12 +3470,47 @@ export default function CNCWorkshopTab({
             </div>
 
             {/* Filter & Count Row */}
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex-1 flex items-center gap-1.5 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex-1 flex flex-wrap items-center gap-1.5 min-w-0">
                 <select
+                  aria-label="Filter Job Queue by Date"
+                  value={queueDatePreset}
+                  onChange={(e) =>
+                    handleQueueDatePresetChange(e.target.value as CNCQueueDatePreset)
+                  }
+                  className={`py-1 px-2 border rounded-lg text-xs font-semibold focus:outline-none ${
+                    queueDatePreset !== 'all'
+                      ? 'bg-teal-50 border-teal-300 text-[#115e59]'
+                      : 'bg-stone-50 border-stone-200 text-stone-700 focus:bg-white'
+                  }`}
+                >
+                  {CNC_QUEUE_DATE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => setIsQueueTimeFilterOpen((prev) => !prev)}
+                  className={`px-2 py-1 border rounded-lg text-xs font-semibold inline-flex items-center gap-1 ${
+                    queueStartTime || queueEndTime
+                      ? 'bg-teal-50 border-teal-300 text-[#115e59]'
+                      : isQueueTimeFilterOpen
+                      ? 'bg-stone-100 border-stone-300 text-stone-800'
+                      : 'bg-stone-50 border-stone-200 text-stone-700'
+                  }`}
+                >
+                  <Clock size={12} />
+                  <span>{queueStartTime || queueEndTime ? `${queueStartTime || '00:00'}–${queueEndTime || '23:59'}` : 'Time'}</span>
+                </button>
+
+                <select
+                  aria-label="Filter Job Queue by Status"
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
-                  className="flex-1 py-1 px-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:bg-white focus:outline-none"
+                  className="flex-1 min-w-[110px] py-1 px-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:bg-white focus:outline-none"
                 >
                   <option value="all">All Statuses</option>
                   <option value="Queued">Queued</option>
@@ -3241,16 +3518,14 @@ export default function CNCWorkshopTab({
                   <option value="Completed">Completed</option>
                 </select>
 
-                {(searchTerm || statusFilter !== 'all') && (
+                {hasActiveQueueFilters && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setSearchTerm('');
-                      setStatusFilter('all');
-                    }}
-                    className="px-2 py-1 text-[11px] font-bold text-stone-500 hover:text-stone-800 bg-stone-100 rounded-lg shrink-0"
+                    onClick={handleClearQueueFilters}
+                    className="px-2 py-1 text-[11px] font-bold text-stone-600 hover:text-stone-900 bg-stone-100 rounded-lg shrink-0 inline-flex items-center gap-1"
                   >
-                    Reset
+                    <RotateCcw size={11} />
+                    <span>Clear Filters</span>
                   </button>
                 )}
               </div>
@@ -3259,6 +3534,57 @@ export default function CNCWorkshopTab({
                 Queue: <strong className="text-teal-800 font-bold">{filteredQueueItems.length}</strong>
               </span>
             </div>
+
+            {(queueDatePreset === 'custom' || isQueueTimeFilterOpen || Boolean(queueStartTime || queueEndTime)) && (
+              <div className="pt-2 border-t border-stone-100 grid grid-cols-2 gap-2">
+                {queueDatePreset === 'custom' && (
+                  <>
+                    <label className="text-[11px] space-y-1">
+                      <span className="font-semibold text-stone-500 block">Start Date</span>
+                      <input
+                        type="date"
+                        value={queueCustomStart}
+                        onChange={(e) => handleQueueCustomStartChange(e.target.value)}
+                        className="w-full px-2 py-1 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-800"
+                      />
+                    </label>
+                    <label className="text-[11px] space-y-1">
+                      <span className="font-semibold text-stone-500 block">End Date</span>
+                      <input
+                        type="date"
+                        value={queueCustomEnd}
+                        min={queueCustomStart || undefined}
+                        onChange={(e) => handleQueueCustomEndChange(e.target.value)}
+                        className="w-full px-2 py-1 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-800"
+                      />
+                    </label>
+                  </>
+                )}
+                {(isQueueTimeFilterOpen || Boolean(queueStartTime || queueEndTime)) && (
+                  <>
+                    <label className="text-[11px] space-y-1">
+                      <span className="font-semibold text-stone-500 block">Start Time</span>
+                      <input
+                        type="time"
+                        value={queueStartTime}
+                        onChange={(e) => handleQueueStartTimeChange(e.target.value)}
+                        className="w-full px-2 py-1 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-800"
+                      />
+                    </label>
+                    <label className="text-[11px] space-y-1">
+                      <span className="font-semibold text-stone-500 block">End Time</span>
+                      <input
+                        type="time"
+                        value={queueEndTime}
+                        min={queueStartTime || undefined}
+                        onChange={(e) => handleQueueEndTimeChange(e.target.value)}
+                        className="w-full px-2 py-1 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-800"
+                      />
+                    </label>
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Desktop Table View */}
@@ -3289,7 +3615,7 @@ export default function CNCWorkshopTab({
                           {item.rawJob && (
                             <button
                               type="button"
-                              onClick={() => setQuickFilesModalJob(item.rawJob || null)}
+                              onClick={() => handleOpenQuickFilesModal(item.rawJob)}
                               className="px-1.5 py-0.5 rounded-md text-[10px] font-sans font-bold bg-teal-50 text-teal-800 hover:bg-teal-100 hover:text-teal-900 border border-teal-200/80 inline-flex items-center gap-1 transition cursor-pointer"
                               title="Click to view and manage CNC program files (.dxf / .nc)"
                             >
@@ -3452,7 +3778,7 @@ export default function CNCWorkshopTab({
           <div className="block md:hidden space-y-2">
             {filteredQueueItems.map(item => {
               const isExpanded = expandedJobIds.has(item.id);
-              const job: CNCJob | null = item.rawJob ?? null;
+              const job = item.rawJob;
               const order = item.rawOrder;
 
               const articleNo = job?.article_no || job?.job_number || item.article_no;
@@ -3668,16 +3994,22 @@ export default function CNCWorkshopTab({
                           <div className="flex items-center gap-1.5">
                             <FileCode size={12} className="text-teal-700" />
                             <span>Program Files (.dxf / .nc)</span>
-                            <button
-                              type="button"
-                              onClick={() => setQuickFilesModalJob(job)}
-                              className="px-1.5 py-0.2 bg-teal-100 hover:bg-teal-200 text-teal-900 rounded-full font-mono text-[9px] font-extrabold border border-teal-200 transition cursor-pointer"
-                              title="Click to view file list and version history"
-                            >
-                              {job?.program_files_count !== undefined
-                                ? `${job.program_files_count} ${job.program_files_count === 1 ? 'file' : 'files'}`
-                                : (job?.fileName || programFile ? '1 file' : '0 files')}
-                            </button>
+                            {job ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenQuickFilesModal(job)}
+                                className="px-1.5 py-0.2 bg-teal-100 hover:bg-teal-200 text-teal-900 rounded-full font-mono text-[9px] font-extrabold border border-teal-200 transition cursor-pointer"
+                                title="Click to view file list and version history"
+                              >
+                                {job.program_files_count !== undefined
+                                  ? `${job.program_files_count} ${job.program_files_count === 1 ? 'file' : 'files'}`
+                                  : (job.fileName || programFile ? '1 file' : '0 files')}
+                              </button>
+                            ) : (
+                              <span className="px-1.5 py-0.2 bg-stone-100 text-stone-600 rounded-full font-mono text-[9px] font-bold border border-stone-200">
+                                {programFile ? '1 file' : '0 files'}
+                              </span>
+                            )}
                           </div>
                           {(job?.fileUrl || job?.design_file_url || order?.cnc_file_url || (job?.program_files_count && job.program_files_count > 0)) && (
                             <span className="text-[9px] text-teal-700 font-semibold bg-teal-50 px-1.5 py-0.2 rounded border border-teal-200">
@@ -3686,24 +4018,42 @@ export default function CNCWorkshopTab({
                           )}
                         </div>
                         <div className="p-1.5 bg-stone-50 rounded border border-stone-200/60 font-mono text-[11px] text-stone-800 flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setQuickFilesModalJob(job)}
-                            className="truncate font-semibold text-left text-teal-900 hover:text-teal-700 transition cursor-pointer hover:underline"
-                            title="Click to open CNC Program Files manager"
-                          >
-                            {job?.fileName || job?.design_file_name || programFile || <span className="text-stone-400 italic">No files attached</span>}
-                          </button>
-                          <div className="flex items-center gap-1 shrink-0">
+                          {job ? (
                             <button
                               type="button"
-                              onClick={() => setQuickFilesModalJob(job)}
-                              className="px-2 py-0.5 bg-teal-700 hover:bg-teal-800 text-white rounded text-[10px] font-bold transition flex items-center gap-1 shrink-0 cursor-pointer shadow-2xs"
-                              title="View & manage CNC program files"
+                              onClick={() => handleOpenQuickFilesModal(job)}
+                              className="truncate font-semibold text-left text-teal-900 hover:text-teal-700 transition cursor-pointer hover:underline"
+                              title="Click to open CNC Program Files manager"
                             >
-                              <FileCode size={10} />
-                              <span>Files ({job?.program_files_count !== undefined ? job.program_files_count : (job?.fileName || programFile ? 1 : 0)})</span>
+                              {job.fileName || job.design_file_name || programFile || <span className="text-stone-400 italic">No files attached</span>}
                             </button>
+                          ) : (
+                            <span className="truncate font-semibold text-left text-stone-600">
+                              {programFile || <span className="text-stone-400 italic">Log specs to attach files</span>}
+                            </span>
+                          )}
+                          <div className="flex items-center gap-1 shrink-0">
+                            {job ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenQuickFilesModal(job)}
+                                className="px-2 py-0.5 bg-teal-700 hover:bg-teal-800 text-white rounded text-[10px] font-bold transition flex items-center gap-1 shrink-0 cursor-pointer shadow-2xs"
+                                title="View & manage CNC program files"
+                              >
+                                <FileCode size={10} />
+                                <span>Files ({job.program_files_count !== undefined ? job.program_files_count : (job.fileName || programFile ? 1 : 0)})</span>
+                              </button>
+                            ) : order ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenNewJobModal(order)}
+                                className="px-2 py-0.5 bg-stone-200 hover:bg-stone-300 text-stone-800 rounded text-[10px] font-bold transition flex items-center gap-1 shrink-0 cursor-pointer shadow-2xs"
+                                title="Log CNC job specifications to attach .dxf / .nc files"
+                              >
+                                <Plus size={10} />
+                                <span>Log Specs</span>
+                              </button>
+                            ) : null}
                             {(job?.fileUrl || job?.design_file_url || order?.cnc_file_url) && (
                               <button
                                 type="button"
