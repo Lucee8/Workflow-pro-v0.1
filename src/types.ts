@@ -644,11 +644,93 @@ export type CNCDurationUnit = 'Minutes' | 'Hours' | 'Days';
 
 export interface CNCMachineTimeSession {
   id: string;
+  session_date?: string; // Optional YYYY-MM-DD (Asia/Kolkata) operational date anchor for multi-day jobs
   start_time: string; // 24-hour HH:MM
   stop_time: string; // 24-hour HH:MM
   running_time: string; // Calculated HH:MM duration
   duration_minutes: number;
   is_overnight: boolean;
+}
+
+export type CNCBillingStatus = 'uninvoiced' | 'invoiced' | 'partially_paid' | 'paid';
+
+export type CNCPaymentMode =
+  | 'Cash'
+  | 'UPI'
+  | 'Bank Transfer'
+  | 'Card'
+  | 'Cheque'
+  | 'Adjustment';
+
+export interface CNCPaymentTransaction {
+  id: string;
+  cnc_job_id: string;
+  order_id?: string;
+  amount: number; // Payment amount received in ₹ (> 0)
+  payment_date: string; // YYYY-MM-DD (Asia/Kolkata)
+  payment_mode: CNCPaymentMode;
+  reference_no?: string;
+  notes?: string;
+  recorded_by: string;
+  recorded_by_uid?: string;
+  recorded_at: string; // ISO 8601 timestamp
+  is_voided?: boolean;
+  voided_at?: string;
+  voided_by?: string;
+  void_reason?: string;
+}
+
+export interface CNCWorkshopCostConfig {
+  id?: 'cnc_cost_config';
+  loanEmi: number;
+  worker1Salary: number;
+  worker2Salary: number;
+  toolsConsumables: number;
+  electricityMisc: number;
+  workingDays: number;
+  version?: number;
+  updated_at?: string;
+  updated_by?: string;
+  updated_by_uid?: string;
+}
+
+/**
+ * Manager-safe projection of break-even operational targets without exposing
+ * confidential Admin salary or granular overhead expense fields.
+ */
+export interface CNCOperationalTargetSummary {
+  id?: 'cnc_operational_targets';
+  dailyBreakEvenTarget: number;
+  recommendedDailyTarget: number;
+  monthlyBreakEvenTotal: number;
+  workingDaysPerMonth: number;
+  version?: number;
+  updated_at?: string;
+}
+
+export type CNCReportingDateDimension =
+  | 'job_date'
+  | 'completion_date'
+  | 'billing_date'
+  | 'payment_date';
+
+export interface CNCStatusCorrectionAuditPayload {
+  jobId: string;
+  jobNumber: string;
+  fromStatus: CNCJobStatus;
+  toStatus: CNCJobStatus;
+  reason: string;
+  correctedBy: string;
+  correctedByUid: string;
+  correctedByRole: UserRole | string;
+  correctedAt: string;
+}
+
+export interface CNCDuplicateCluster {
+  clusterKey: string;
+  matchReason: 'same_order_operation_signature' | 'same_job_number_signature';
+  jobIds: string[];
+  jobs: CNCJob[];
 }
 
 export interface CNCJob {
@@ -658,7 +740,16 @@ export interface CNCJob {
   customer_name?: string; // Historical customer reference preserved on existing jobs
   jobName?: string; // Dedicated job name for CNC Workshop entries
   job_number: string; // Sequential CNC job ID (e.g. CNC-2026-001)
-  job_date: string; // YYYY-MM-DD
+  job_date: string; // YYYY-MM-DD (Asia/Kolkata operational/work date)
+  completion_date?: string; // YYYY-MM-DD (Asia/Kolkata physical completion date)
+  billing_status?: CNCBillingStatus; // Explicit invoicing & settlement state
+  billing_date?: string; // YYYY-MM-DD (Asia/Kolkata revenue recognition/invoice date)
+  invoiced_amount?: number; // Billed amount in ₹ once invoiced (defaults to amount when invoiced)
+  invoice_ref?: string; // Optional invoice / bill number reference
+  invoiced_at?: string; // ISO timestamp when invoiced
+  invoiced_by?: string; // Actor who marked the job invoiced
+  paid_amount?: number; // Cached sum cache only; aggregate from CNCPaymentTransaction records
+  payment_transactions?: CNCPaymentTransaction[]; // Individual payment transactions when joined/embedded
   product_name: string; // Component or product (e.g. Mandir Jali Panel, Bed Headboard)
   material: string; // Timber/Sheet (e.g. Teak Wood, Akashi, Shivan, or custom material)
   dimensions: string; // e.g. 48" x 24" x 1.5"
@@ -680,9 +771,16 @@ export interface CNCJob {
   machine_running_time?: string; // Calculated total HH:MM duration across all sessions
   is_overnight?: boolean; // True when any session Stop Time is on the following day (past midnight)
   time_sessions?: CNCMachineTimeSession[]; // Structured multi-session machine running time records
-  amount: number; // CNC revenue/rate in ₹
+  amount: number; // Initial/estimated job value or rate in ₹ (Manager-editable while uninvoiced)
   status: CNCJobStatus;
   notes?: string;
+  // Manual status correction & migration review metadata
+  status_correction_reason?: string;
+  status_corrected_by?: string;
+  status_corrected_at?: string;
+  date_review_status?: 'verified' | 'needs_review';
+  is_deleted?: boolean;
+  deleted_at?: string;
   // CNC Program File Metadata (Firebase Storage)
   fileName?: string; // Uploaded .dxf or .nc file name
   fileUrl?: string; // Firebase Storage download URL

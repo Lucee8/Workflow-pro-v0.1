@@ -1014,7 +1014,7 @@ export async function saveCRMQuotationToFirebase(quote: CRMQuotation, actor?: Us
               if (typeof img === 'string') return { url: img, description: '' };
               if (img && typeof img === 'object' && img.url) return { url: img.url, description: img.description || '' };
               return null;
-            }).filter((img): img is { url: string; description: string } => img !== null)
+            }).filter(Boolean)
           : []
       })) : []
     };
@@ -1491,6 +1491,7 @@ export async function saveCNCToolToFirebase(tool: CNCTool, actor?: User | null):
     await setDoc(doc(db, 'cncTools', tool.id), cleanUndefined(tool));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
@@ -1851,7 +1852,3 @@ export async function checkOperatorInviteByEmail(email: string): Promise<Operato
     return null;
   }
 }
-
-
-
-

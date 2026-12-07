@@ -352,6 +352,24 @@
         "jobName": { "type": "string", "description": "Dedicated job name entered for the CNC workshop task" },
         "job_number": { "type": "string", "description": "Sequential CNC job identifier" },
         "job_date": { "type": "string", "format": "date" },
+        "completion_date": { "type": "string", "format": "date" },
+        "billing_status": { "type": "string", "enum": ["uninvoiced", "invoiced", "partially_paid", "paid"] },
+        "billing_date": { "type": "string", "format": "date" },
+        "invoiced_amount": { "type": "number" },
+        "invoice_ref": { "type": "string" },
+        "invoiced_at": { "type": "string", "format": "date-time" },
+        "invoiced_by": { "type": "string" },
+        "paid_amount": { "type": "number" },
+        "payment_transactions": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "status_correction_reason": { "type": "string" },
+        "status_corrected_by": { "type": "string" },
+        "status_corrected_at": { "type": "string", "format": "date-time" },
+        "date_review_status": { "type": "string", "enum": ["verified", "needs_review"] },
+        "is_deleted": { "type": "boolean" },
+        "deleted_at": { "type": "string", "format": "date-time" },
         "product_name": { "type": "string" },
         "material": { "type": "string", "description": "Wood or panel material type" },
         "dimensions": { "type": "string" },
@@ -699,4 +717,3 @@
     }
   }
 }
-  

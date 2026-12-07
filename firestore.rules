@@ -162,6 +162,10 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'job_date', 'job_type', 'status', 'created_at'])
         && data.keys().hasOnly([
           'id', 'order_id', 'article_no', 'customer_name', 'jobName', 'job_number', 'job_date',
+          'completion_date', 'billing_status', 'billing_date', 'invoiced_amount', 'invoice_ref',
+          'invoiced_at', 'invoiced_by', 'paid_amount', 'payment_transactions',
+          'status_correction_reason', 'status_corrected_by', 'status_corrected_at',
+          'date_review_status', 'is_deleted', 'deleted_at',
           'product_name', 'material', 'dimensions', 'job_type', 'machine_name',
           'tool_id', 'tool_name', 'run_time_minutes', 'design_time_minutes',
           'design_time_value', 'design_time_unit', 'completion_time_minutes',
@@ -174,6 +178,21 @@ service cloud.firestore {
         ])
         && isValidId(data.id)
         && isValidDateStr(data.job_date)
+        && (!data.keys().hasAny(['completion_date']) || data.completion_date == '' || isValidDateStr(data.completion_date))
+        && (!data.keys().hasAny(['billing_status']) || data.billing_status in ['uninvoiced', 'invoiced', 'partially_paid', 'paid'])
+        && (!data.keys().hasAny(['billing_date']) || data.billing_date == '' || isValidDateStr(data.billing_date))
+        && (!data.keys().hasAny(['invoiced_amount']) || (data.invoiced_amount is number && data.invoiced_amount >= 0 && data.invoiced_amount <= 10000000))
+        && (!data.keys().hasAny(['invoice_ref']) || (data.invoice_ref is string && data.invoice_ref.size() <= 120))
+        && (!data.keys().hasAny(['invoiced_at']) || (data.invoiced_at is string && data.invoiced_at.size() <= 64))
+        && (!data.keys().hasAny(['invoiced_by']) || (data.invoiced_by is string && data.invoiced_by.size() <= 128))
+        && (!data.keys().hasAny(['paid_amount']) || (data.paid_amount is number && data.paid_amount >= 0 && data.paid_amount <= 10000000))
+        && (!data.keys().hasAny(['payment_transactions']) || (data.payment_transactions is list && data.payment_transactions.size() <= 100))
+        && (!data.keys().hasAny(['status_correction_reason']) || (data.status_correction_reason is string && data.status_correction_reason.size() <= 500))
+        && (!data.keys().hasAny(['status_corrected_by']) || (data.status_corrected_by is string && data.status_corrected_by.size() <= 128))
+        && (!data.keys().hasAny(['status_corrected_at']) || (data.status_corrected_at is string && data.status_corrected_at.size() <= 64))
+        && (!data.keys().hasAny(['date_review_status']) || data.date_review_status in ['verified', 'needs_review'])
+        && (!data.keys().hasAny(['is_deleted']) || data.is_deleted is bool)
+        && (!data.keys().hasAny(['deleted_at']) || (data.deleted_at is string && data.deleted_at.size() <= 64))
         && data.job_type in [
           'Cutting', 'Carving', 'Turning', 'Pillar',
           'Jali Cutting', '3D Relief', 'Grooving', 'Engraving',
@@ -709,11 +728,25 @@ service cloud.firestore {
       allow create: if isValidId(jobId)
         && isValidCncJob(incoming())
         && (
-          isCNCManager()
+          isAdmin()
+          || (
+            isCNCManager()
+            && !incoming().keys().hasAny([
+              'billing_date', 'invoiced_amount', 'invoice_ref',
+              'invoiced_at', 'invoiced_by', 'paid_amount', 'payment_transactions',
+              'status_correction_reason', 'status_corrected_by', 'status_corrected_at'
+            ])
+            && (!incoming().keys().hasAny(['billing_status']) || incoming().billing_status == 'uninvoiced')
+          )
           || (
             isActiveOperator()
             && incoming().operator_id == staffUserId()
             && (!incoming().keys().hasAny(['amount']) || incoming().amount == 0)
+            && !incoming().keys().hasAny([
+              'billing_status', 'billing_date', 'invoiced_amount', 'invoice_ref',
+              'invoiced_at', 'invoiced_by', 'paid_amount', 'payment_transactions',
+              'status_correction_reason', 'status_corrected_by', 'status_corrected_at'
+            ])
           )
         );
       allow update: if isValidId(jobId)
@@ -721,11 +754,26 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().created_at == existing().created_at
         && (
-          isCNCManager()
+          isAdmin()
+          || (
+            isCNCManager()
+            && !incoming().diff(existing()).affectedKeys().hasAny([
+              'billing_status', 'billing_date', 'invoiced_amount', 'invoice_ref',
+              'invoiced_at', 'invoiced_by', 'paid_amount', 'payment_transactions',
+              'status_correction_reason', 'status_corrected_by', 'status_corrected_at'
+            ])
+            && !(
+              existing().keys().hasAny(['billing_status'])
+              && existing().billing_status in ['invoiced', 'partially_paid', 'paid']
+              && incoming().diff(existing()).affectedKeys().hasAny(['amount'])
+            )
+            && !(existing().status == 'Completed' && incoming().status != 'Completed')
+          )
           || (
             isActiveOperator()
             && existing().operator_id == staffUserId()
             && incoming().operator_id == staffUserId()
+            && !(existing().status == 'Completed' && incoming().status != 'Completed')
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'job_date', 'article_no', 'job_number', 'customer_name', 'jobName', 'job_type', 'machine_name',
               'tool_id', 'tool_name', 'material',
@@ -734,7 +782,7 @@ service cloud.firestore {
               'run_time_minutes', 'start_time', 'stop_time', 'machine_running_time', 'is_overnight', 'time_sessions',
               'status', 'notes', 'fileName', 'fileUrl', 'storagePath', 'fileSize', 'uploadedAt',
               'program_files_count', 'design_file', 'design_file_url', 'design_file_name',
-              'design_file_size', 'design_file_uploaded_at', 'completed_at', 'updated_at'
+              'design_file_size', 'design_file_uploaded_at', 'completed_at', 'completion_date', 'updated_at'
             ])
           )
         );

@@ -3,8 +3,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { CNCJob, CNCTool, Order } from '../types';
-import { getJobRunningMinutes } from './cncHelpers';
+import {
+  ActivityEvent,
+  CNCBillingStatus,
+  CNCDuplicateCluster,
+  CNCJob,
+  CNCJobStatus,
+  CNCOperationalTargetSummary,
+  CNCPaymentTransaction,
+  CNCReportingDateDimension,
+  CNCStatusCorrectionAuditPayload,
+  CNCTool,
+  Order,
+  UserRole,
+} from '../types';
+import {
+  isAdminRole,
+  isCNCManagerRole,
+  isOperatorRole,
+  resolveNormalizedCNCMachine,
+  sumCNCJobMachiningMinutesInRange,
+} from './cncHelpers';
 import {
   getKolkataDateParts,
   getKolkataDateString,
@@ -87,6 +106,42 @@ export function isValidYMD(value?: string | null): value is string {
     dt.getUTCMonth() === m - 1 &&
     dt.getUTCDate() === d
   );
+}
+
+/**
+ * Converts any date string, ISO timestamp, Date, epoch ms, or Firestore Timestamp
+ * into an Asia/Kolkata calendar date string (YYYY-MM-DD), or null if invalid.
+ * Never falls back to today's date.
+ */
+export function toISTDateYMD(input: unknown): string | null {
+  if (input === null || input === undefined || input === '') return null;
+  if (typeof input === 'string') {
+    const trimmed: string = input.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      return isValidYMD(trimmed) ? trimmed : null;
+    }
+    const dmy = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+    if (dmy) {
+      const candidate = `${dmy[3]}-${pad2(Number(dmy[2]))}-${pad2(Number(dmy[1]))}`;
+      return isValidYMD(candidate) ? candidate : null;
+    }
+  }
+  const ms = parseDateTimestampMs(input);
+  if (ms === null || Number.isNaN(ms)) return null;
+  const ymd = getKolkataDateString(new Date(ms));
+  return isValidYMD(ymd) ? ymd : null;
+}
+
+export function isYMDInBounds(
+  ymd: string | null,
+  bounds: Pick<CNCDateFilterBounds, 'preset' | 'startYMD' | 'endYMD' | 'isValid'>
+): boolean {
+  if (!bounds.isValid) return false;
+  if (bounds.preset === 'all') return true;
+  if (!ymd || !isValidYMD(ymd)) return false;
+  if (bounds.startYMD && ymd < bounds.startYMD) return false;
+  if (bounds.endYMD && ymd > bounds.endYMD) return false;
+  return true;
 }
 
 export function formatYMDShort(ymd: string, includeYear: boolean = false): string {
@@ -309,13 +364,27 @@ export function getCNCDateFilterBounds(
 }
 
 /**
- * Deduplicates CNCJob records by `id` (retaining the latest record by updated_at/completed_at/created_at)
- * to guarantee zero double-counting of revenue, jobs, or machining hours.
+ * Excludes soft-deleted CNCJob records and deduplicates strictly by Firestore document `id`
+ * (retaining the latest record by updated_at/completed_at/created_at).
+ * Never drops distinct jobs sharing an `order_id` or `job_number`.
  */
-export function deduplicateCNCJobs(jobs: ReadonlyArray<CNCJob>): CNCJob[] {
+export function deduplicateCNCJobs(
+  jobs: ReadonlyArray<CNCJob>,
+  deletedJobIds?: ReadonlySet<string> | ReadonlyArray<string>
+): CNCJob[] {
+  const deletedSet =
+    deletedJobIds instanceof Set
+      ? deletedJobIds
+      : Array.isArray(deletedJobIds)
+        ? new Set(deletedJobIds)
+        : null;
+
   const map = new Map<string, CNCJob>();
   for (const job of jobs || []) {
     if (!job || !job.id) continue;
+    if (job.is_deleted || job.deleted_at) continue;
+    if (deletedSet && deletedSet.has(job.id)) continue;
+
     const existing = map.get(job.id);
     if (!existing) {
       map.set(job.id, job);
@@ -333,25 +402,574 @@ export function deduplicateCNCJobs(jobs: ReadonlyArray<CNCJob>): CNCJob[] {
 }
 
 /**
- * Completion / billing timestamp used for Completed Jobs & Revenue Earned.
- * Prefers explicit `completed_at`, falling back to `job_date`, `updated_at`, `created_at`.
+ * Non-destructively detects suspected duplicate CNC job records without hiding or discarding any job.
+ * Legitimate multiple operations for the same order (e.g., Carving vs. Turning vs. Rework) have
+ * different operation/machine/amount/duration signatures and are NOT flagged as duplicates.
+ */
+export function detectSuspectedDuplicateCNCJobs(
+  jobs: ReadonlyArray<CNCJob>
+): CNCDuplicateCluster[] {
+  const deduped = deduplicateCNCJobs(jobs);
+  const clusters: CNCDuplicateCluster[] = [];
+  const seenPairs = new Set<string>();
+
+  const orderOpGroups = new Map<string, CNCJob[]>();
+  const jobNumberGroups = new Map<string, CNCJob[]>();
+
+  for (const job of deduped) {
+    const orderId = (job.order_id || '').trim();
+    const jobDate = toISTDateYMD(job.job_date) || '';
+    const amount = Math.round((Number(job.amount) || 0) * 100);
+    const runMins = Math.round(Number(job.run_time_minutes) || 0);
+
+    if (orderId && jobDate) {
+      const key = [
+        orderId.toLowerCase(),
+        (job.job_type || '').trim().toLowerCase(),
+        (job.machine_name || '').trim().toLowerCase(),
+        jobDate,
+        String(amount),
+        String(runMins),
+      ].join('|');
+      const list = orderOpGroups.get(key) || [];
+      list.push(job);
+      orderOpGroups.set(key, list);
+    }
+
+    const jobNumber = (job.job_number || '').trim().toLowerCase();
+    if (jobNumber && jobDate) {
+      const key = [
+        jobNumber,
+        jobDate,
+        (job.job_type || '').trim().toLowerCase(),
+        String(amount),
+        String(runMins),
+      ].join('|');
+      const list = jobNumberGroups.get(key) || [];
+      list.push(job);
+      jobNumberGroups.set(key, list);
+    }
+  }
+
+  for (const [key, group] of orderOpGroups.entries()) {
+    if (group.length < 2) continue;
+    const idSignature = group
+      .map((j) => j.id)
+      .sort()
+      .join(',');
+    seenPairs.add(idSignature);
+    clusters.push({
+      clusterKey: `order:${key}`,
+      matchReason: 'same_order_operation_signature',
+      jobIds: group.map((j) => j.id),
+      jobs: group,
+    });
+  }
+
+  for (const [key, group] of jobNumberGroups.entries()) {
+    if (group.length < 2) continue;
+    const idSignature = group
+      .map((j) => j.id)
+      .sort()
+      .join(',');
+    if (seenPairs.has(idSignature)) continue;
+    clusters.push({
+      clusterKey: `jobnum:${key}`,
+      matchReason: 'same_job_number_signature',
+      jobIds: group.map((j) => j.id),
+      jobs: group,
+    });
+  }
+
+  return clusters;
+}
+
+/**
+ * Operational / scheduled work date (IST YYYY-MM-DD) for Queue and active workflow counts.
+ */
+export function getJobOperationalDateIST(job: CNCJob): string | null {
+  return toISTDateYMD(job.job_date) || toISTDateYMD(job.created_at);
+}
+
+/**
+ * Completion reporting date (IST YYYY-MM-DD) used for Completed Jobs KPI and reports.
+ * Uses the original operational CNC job date (`job_date`, falling back to `created_at`).
+ * Never uses `completion_date`, `completed_at`, or `updated_at` for reporting attribution;
+ * actual completion timestamps remain preserved on the job record for audit/history.
+ */
+export function getJobCompletionDateIST(job: CNCJob): string | null {
+  if (job.status !== 'Completed') return null;
+  return getJobOperationalDateIST(job);
+}
+
+/**
+ * Explicit billing qualification check.
+ * A completed job does NOT automatically qualify as invoiced revenue unless its
+ * `billing_status` explicitly reflects invoicing or settlement.
+ */
+export function isJobInvoiced(job: CNCJob): boolean {
+  return (
+    job.billing_status === 'invoiced' ||
+    job.billing_status === 'partially_paid' ||
+    job.billing_status === 'paid'
+  );
+}
+
+/**
+ * Revenue recognition / invoice date (IST YYYY-MM-DD).
+ * Returns null if the job has not been invoiced.
+ */
+export function getJobBillingDateIST(job: CNCJob): string | null {
+  if (!isJobInvoiced(job)) return null;
+  return (
+    toISTDateYMD(job.billing_date) ||
+    (job.invoiced_at ? toISTDateYMD(job.invoiced_at) : null) ||
+    getJobCompletionDateIST(job) ||
+    toISTDateYMD(job.job_date)
+  );
+}
+
+/**
+ * Authoritative invoiced amount in ₹ for an invoiced job (0 if uninvoiced).
+ */
+export function getJobEffectiveInvoicedAmount(job: CNCJob): number {
+  if (!isJobInvoiced(job)) return 0;
+  return Math.max(0, Number(job.invoiced_amount ?? job.amount) || 0);
+}
+
+/**
+ * Extracts active (non-voided) individual CNCPaymentTransaction records for a job.
+ */
+export function getActivePaymentsForJob(
+  job: CNCJob,
+  externalTransactions?: ReadonlyArray<CNCPaymentTransaction>
+): CNCPaymentTransaction[] {
+  const byId = new Map<string, CNCPaymentTransaction>();
+
+  const collect = (tx?: CNCPaymentTransaction) => {
+    if (!tx || !tx.id) return;
+    if (tx.cnc_job_id !== job.id) return;
+    if (tx.is_voided) {
+      byId.delete(tx.id);
+      return;
+    }
+    const amt = Number(tx.amount);
+    if (!Number.isFinite(amt) || amt <= 0) return;
+    byId.set(tx.id, tx);
+  };
+
+  for (const tx of job.payment_transactions || []) {
+    collect(tx);
+  }
+  for (const tx of externalTransactions || []) {
+    collect(tx);
+  }
+
+  return Array.from(byId.values()).sort((a, b) =>
+    (a.payment_date || '').localeCompare(b.payment_date || '')
+  );
+}
+
+export interface CNCJobPaymentSummary {
+  jobId: string;
+  isInvoiced: boolean;
+  invoicedAmount: number;
+  totalPaid: number;
+  balanceDue: number;
+  derivedBillingStatus: CNCBillingStatus;
+  activeTransactions: CNCPaymentTransaction[];
+}
+
+/**
+ * Calculates total received amount and remaining receivable strictly from individual
+ * payment transaction records rather than a single mutable payment_date scalar.
+ */
+export function computeJobPaymentSummary(
+  job: CNCJob,
+  externalTransactions?: ReadonlyArray<CNCPaymentTransaction>
+): CNCJobPaymentSummary {
+  const activeTransactions = getActivePaymentsForJob(job, externalTransactions);
+  const invoiced = isJobInvoiced(job);
+  const invoicedAmount = getJobEffectiveInvoicedAmount(job);
+  const totalPaid = activeTransactions.reduce(
+    (sum, tx) => sum + Math.max(0, Number(tx.amount) || 0),
+    0
+  );
+  const balanceDue = Math.max(0, invoicedAmount - totalPaid);
+
+  let derivedBillingStatus: CNCBillingStatus = 'uninvoiced';
+  if (invoiced) {
+    if (invoicedAmount > 0 && totalPaid >= invoicedAmount) {
+      derivedBillingStatus = 'paid';
+    } else if (totalPaid > 0) {
+      derivedBillingStatus = 'partially_paid';
+    } else {
+      derivedBillingStatus = 'invoiced';
+    }
+  }
+
+  return {
+    jobId: job.id,
+    isInvoiced: invoiced,
+    invoicedAmount,
+    totalPaid,
+    balanceDue,
+    derivedBillingStatus,
+    activeTransactions,
+  };
+}
+
+/**
+ * Legacy-compatible completion / billing timestamp helper.
  */
 export function getJobCompletionBillingTimestamp(job: CNCJob): unknown {
-  return job.completed_at || job.job_date || job.updated_at || job.created_at;
+  return (
+    getJobCompletionDateIST(job) ||
+    job.job_date ||
+    job.created_at
+  );
 }
 
 /**
  * Creation / scheduled workflow timestamp used for Active / Queued / Pending jobs.
  */
 export function getJobActivityTimestamp(job: CNCJob): unknown {
-  return job.job_date || job.created_at || job.updated_at;
+  return getJobOperationalDateIST(job) || job.job_date || job.created_at;
 }
 
 /**
- * Machining-log timestamp used for cumulative spindle / machining hours.
+ * Machining-log timestamp used for legacy single-timestamp references.
  */
 export function getJobMachiningTimestamp(job: CNCJob): unknown {
-  return job.job_date || job.completed_at || job.updated_at || job.created_at;
+  return job.job_date || job.completed_at || job.created_at;
+}
+
+/**
+ * Resolves the IST date for a job under a specific reporting date dimension.
+ */
+export function getJobDateByDimensionIST(
+  job: CNCJob,
+  dimension: CNCReportingDateDimension
+): string | null {
+  switch (dimension) {
+    case 'completion_date':
+      return getJobCompletionDateIST(job);
+    case 'billing_date':
+      return getJobBillingDateIST(job);
+    case 'payment_date': {
+      const txs = getActivePaymentsForJob(job);
+      return txs.length > 0 ? toISTDateYMD(txs[txs.length - 1].payment_date) : null;
+    }
+    case 'job_date':
+    default:
+      return getJobOperationalDateIST(job);
+  }
+}
+
+/**
+ * Projects full Admin cost configuration into a Manager-safe operational target summary
+ * without exposing confidential worker salaries or granular overhead expenses.
+ */
+export function sanitizeCostConfigToOperationalTarget(
+  costConfig: WorkshopCostParameters & { version?: number; updated_at?: string }
+): CNCOperationalTargetSummary {
+  const workingDaysPerMonth = Math.max(
+    1,
+    Math.min(31, Math.round(Number(costConfig.workingDays) || 26))
+  );
+  const monthlyBreakEvenTotal =
+    Math.max(0, Number(costConfig.loanEmi) || 0) +
+    Math.max(0, Number(costConfig.worker1Salary) || 0) +
+    Math.max(0, Number(costConfig.worker2Salary) || 0) +
+    Math.max(0, Number(costConfig.toolsConsumables) || 0) +
+    Math.max(0, Number(costConfig.electricityMisc) || 0);
+
+  const dailyBreakEvenTarget = monthlyBreakEvenTotal / workingDaysPerMonth;
+  const recommendedDailyTarget = dailyBreakEvenTarget * 1.2;
+
+  return {
+    id: 'cnc_operational_targets',
+    dailyBreakEvenTarget,
+    recommendedDailyTarget,
+    monthlyBreakEvenTotal,
+    workingDaysPerMonth,
+    ...(costConfig.version !== undefined ? { version: costConfig.version } : {}),
+    ...(costConfig.updated_at ? { updated_at: costConfig.updated_at } : {}),
+  };
+}
+
+/**
+ * Pure RBAC guard for CNC Job `amount` edits:
+ * - Admins / Super Admins: always allowed (edits after invoicing require audit).
+ * - CNC Managers: allowed ONLY while job is uninvoiced (`!isJobInvoiced(job)`).
+ * - Operators & others: strictly denied.
+ */
+export function canRoleModifyCNCAmount(
+  role: UserRole | string | undefined,
+  job: CNCJob
+): { allowed: boolean; requiresAudit: boolean; reason?: string } {
+  if (isAdminRole(role)) {
+    return {
+      allowed: true,
+      requiresAudit: isJobInvoiced(job),
+    };
+  }
+  if (isCNCManagerRole(role)) {
+    if (isJobInvoiced(job)) {
+      return {
+        allowed: false,
+        requiresAudit: true,
+        reason: 'Job is already invoiced; only Admin / Super Admin can adjust invoiced amounts.',
+      };
+    }
+    return {
+      allowed: true,
+      requiresAudit: false,
+    };
+  }
+  return {
+    allowed: false,
+    requiresAudit: false,
+    reason: 'Operators and non-manager roles cannot set or modify CNC job amounts.',
+  };
+}
+
+export function canRoleModifyBillingFields(
+  role: UserRole | string | undefined
+): boolean {
+  return isAdminRole(role);
+}
+
+export function canRoleModifyCostConfig(
+  role: UserRole | string | undefined
+): boolean {
+  return isAdminRole(role);
+}
+
+export function canRoleSoftDeleteCNCJob(
+  role: UserRole | string | undefined
+): boolean {
+  return isAdminRole(role) || isCNCManagerRole(role);
+}
+
+export function canRolePurgeCNCJob(
+  role: UserRole | string | undefined
+): boolean {
+  return isAdminRole(role);
+}
+
+export interface CNCStatusTransitionValidation {
+  allowed: boolean;
+  isManualOverride: boolean;
+  requiresReason: boolean;
+  requiresAtomicAudit: boolean;
+  error?: string;
+}
+
+const WORKFLOW_FORWARD_TRANSITIONS: Record<CNCJobStatus, ReadonlyArray<CNCJobStatus>> = {
+  Pending: ['Queued', 'In Progress', 'Completed', 'Rework'],
+  Queued: ['In Progress', 'Completed', 'Rework', 'Pending'],
+  'In Progress': ['Completed', 'Rework', 'Queued'],
+  Rework: ['In Progress', 'Completed', 'Queued'],
+  Completed: [], // Reverting Completed is strictly an Admin-only manual override
+};
+
+export function validateCNCStatusTransition(params: {
+  role: UserRole | string | undefined;
+  fromStatus: CNCJobStatus;
+  toStatus: CNCJobStatus;
+  reason?: string;
+  isManualFormOverride?: boolean;
+}): CNCStatusTransitionValidation {
+  const { role, fromStatus, toStatus, reason, isManualFormOverride = false } = params;
+  const trimmedReason = (reason || '').trim();
+
+  if (fromStatus === toStatus) {
+    return {
+      allowed: true,
+      isManualOverride: false,
+      requiresReason: false,
+      requiresAtomicAudit: false,
+    };
+  }
+
+  const isRevertCompleted = fromStatus === 'Completed' && toStatus !== 'Completed';
+  const isWorkflowAllowed = WORKFLOW_FORWARD_TRANSITIONS[fromStatus]?.includes(toStatus) ?? false;
+
+  if (isOperatorRole(role)) {
+    if (isManualFormOverride || isRevertCompleted) {
+      return {
+        allowed: false,
+        isManualOverride: true,
+        requiresReason: true,
+        requiresAtomicAudit: true,
+        error: 'Operators cannot perform manual status overrides or revert completed jobs.',
+      };
+    }
+    if (!isWorkflowAllowed) {
+      return {
+        allowed: false,
+        isManualOverride: false,
+        requiresReason: false,
+        requiresAtomicAudit: false,
+        error: `Transition from ${fromStatus} to ${toStatus} is not permitted.`,
+      };
+    }
+    return {
+      allowed: true,
+      isManualOverride: false,
+      requiresReason: false,
+      requiresAtomicAudit: false,
+    };
+  }
+
+  if (isCNCManagerRole(role)) {
+    if (isRevertCompleted || isManualFormOverride) {
+      return {
+        allowed: false,
+        isManualOverride: true,
+        requiresReason: true,
+        requiresAtomicAudit: true,
+        error: 'Manual status corrections and reverting Completed jobs require Admin authorization.',
+      };
+    }
+    if (!isWorkflowAllowed) {
+      return {
+        allowed: false,
+        isManualOverride: false,
+        requiresReason: false,
+        requiresAtomicAudit: false,
+        error: `Transition from ${fromStatus} to ${toStatus} is not permitted.`,
+      };
+    }
+    return {
+      allowed: true,
+      isManualOverride: false,
+      requiresReason: false,
+      requiresAtomicAudit: false,
+    };
+  }
+
+  if (isAdminRole(role)) {
+    const needsManualAudit = isRevertCompleted || isManualFormOverride;
+    if (needsManualAudit && !trimmedReason) {
+      return {
+        allowed: false,
+        isManualOverride: true,
+        requiresReason: true,
+        requiresAtomicAudit: true,
+        error: 'A non-empty correction reason is required for manual status overrides.',
+      };
+    }
+    return {
+      allowed: true,
+      isManualOverride: needsManualAudit,
+      requiresReason: needsManualAudit,
+      requiresAtomicAudit: needsManualAudit,
+    };
+  }
+
+  return {
+    allowed: false,
+    isManualOverride: isManualFormOverride,
+    requiresReason: false,
+    requiresAtomicAudit: false,
+    error: 'Insufficient permissions to change CNC job status.',
+  };
+}
+
+/**
+ * Builds the deterministic atomic status-correction bundle (job update patch + security audit log
+ * + activity timeline proof event) for Phase 2 WriteBatch/Transaction commits.
+ */
+export function buildCNCStatusCorrectionAuditBundle(params: {
+  job: CNCJob;
+  toStatus: CNCJobStatus;
+  reason: string;
+  actor: {
+    authUid: string;
+    userId: string;
+    name: string;
+    email: string;
+    role: UserRole | string;
+  };
+  auditLogId: string;
+  activityEventId: string;
+  now?: Date;
+}): {
+  jobPatch: Partial<CNCJob>;
+  auditPayload: CNCStatusCorrectionAuditPayload;
+  activityEvent: Omit<ActivityEvent, 'createdAt'>;
+} {
+  const { job, toStatus, reason, actor, auditLogId, activityEventId, now = new Date() } = params;
+  const validation = validateCNCStatusTransition({
+    role: actor.role,
+    fromStatus: job.status,
+    toStatus,
+    reason,
+    isManualFormOverride: true,
+  });
+
+  if (!validation.allowed) {
+    throw new Error(validation.error || 'Unauthorized status correction.');
+  }
+
+  const correctedAt = now.toISOString();
+  const trimmedReason = reason.trim();
+
+  const jobPatch: Partial<CNCJob> = {
+    status: toStatus,
+    status_correction_reason: trimmedReason,
+    status_corrected_by: actor.userId,
+    status_corrected_at: correctedAt,
+    updated_at: correctedAt,
+    ...(toStatus === 'Completed' && !job.completion_date
+      ? {
+          completion_date: getKolkataDateString(now),
+          completed_at: job.completed_at || correctedAt,
+        }
+      : {}),
+  };
+
+  const auditPayload: CNCStatusCorrectionAuditPayload = {
+    jobId: job.id,
+    jobNumber: job.job_number,
+    fromStatus: job.status,
+    toStatus,
+    reason: trimmedReason,
+    correctedBy: actor.name,
+    correctedByUid: actor.authUid,
+    correctedByRole: actor.role,
+    correctedAt,
+  };
+
+  const activityEvent: Omit<ActivityEvent, 'createdAt'> = {
+    id: activityEventId,
+    module: 'cnc_workshop',
+    action: 'STATUS_CHANGE',
+    entityType: 'cnc_job',
+    entityId: job.id,
+    entityLabel: `${job.job_number}${job.jobName ? ` • ${job.jobName}` : ''}`,
+    actorAuthUid: actor.authUid,
+    actorUserId: actor.userId,
+    actorName: actor.name,
+    actorEmail: actor.email,
+    actorRole: actor.role,
+    summary: `Status manually corrected from ${job.status} to ${toStatus}: ${trimmedReason}`,
+    changes: [{ field: 'status', from: job.status, to: toStatus }],
+    metadata: {
+      auditLogId,
+      reason: trimmedReason,
+    },
+    proof: {
+      collection: 'cncJobs',
+      documentId: job.id,
+    },
+    verificationStatus: 'RULE_BOUND_MUTATION',
+    source: 'web_client',
+  };
+
+  return { jobPatch, auditPayload, activityEvent };
 }
 
 export interface CNCDashboardComputedMetrics {
@@ -361,9 +979,27 @@ export interface CNCDashboardComputedMetrics {
   queuedJobsCount: number;
   reworkJobsCount: number;
   activeQueueCount: number;
+  /** Authoritative Invoiced Revenue (₹) recognized by billing_date. Preserves `revenueEarned` KPI field. */
   revenueEarned: number;
+  /** Physical Completed Job Value (₹) summed by original operational job date (includes uninvoiced completed work). */
+  completedJobValue: number;
+  /** Explicitly billed/invoiced revenue (₹) summed by billing_date. */
+  invoicedRevenue: number;
+  invoicedJobsCount: number;
+  /** Subset of completed jobs in period that are NOT yet invoiced. */
+  uninvoicedCompletedValue: number;
+  uninvoicedCompletedCount: number;
+  /** Actual cash/payment received (₹) summed strictly from individual CNCPaymentTransaction records by payment_date. */
+  receivedPayments: number;
+  paymentTransactionsCount: number;
+  /** Total remaining receivable across invoiced jobs billed in this period. */
+  outstandingInvoicedBalance: number;
   machiningMinutes: number;
   machiningHours: string;
+  smallMachineMinutes: number;
+  smallMachineHours: string;
+  bigMachineMinutes: number;
+  bigMachineHours: string;
   monthlyCostTarget: number;
   dailyBreakEven: number;
   recommendedDailyTarget: number;
@@ -377,6 +1013,7 @@ export interface CNCDashboardComputedMetrics {
   toBreakEvenAmount: number;
   toolsNeedingAttentionCount: number;
   qaPassRatePct: number;
+  suspectedDuplicateClusters: CNCDuplicateCluster[];
 }
 
 export function computeCNCDashboardMetrics(params: {
@@ -386,7 +1023,10 @@ export function computeCNCDashboardMetrics(params: {
   preset: CNCDashboardDatePreset;
   customStart?: string;
   customEnd?: string;
-  costConfig: WorkshopCostParameters;
+  costConfig?: WorkshopCostParameters;
+  operationalTarget?: CNCOperationalTargetSummary;
+  paymentTransactions?: ReadonlyArray<CNCPaymentTransaction>;
+  deletedJobIds?: ReadonlySet<string> | ReadonlyArray<string>;
   now?: Date;
 }): CNCDashboardComputedMetrics {
   const {
@@ -397,13 +1037,17 @@ export function computeCNCDashboardMetrics(params: {
     customStart,
     customEnd,
     costConfig,
+    operationalTarget,
+    paymentTransactions,
+    deletedJobIds,
     now = new Date(),
   } = params;
 
   const bounds = getCNCDateFilterBounds(preset, customStart, customEnd, now);
-  const { startMs, endMs } = bounds;
+  const { startYMD, endYMD, startMs, endMs } = bounds;
 
-  const dedupedJobs = deduplicateCNCJobs(cncJobs);
+  const dedupedJobs = deduplicateCNCJobs(cncJobs, deletedJobIds);
+  const activeJobIdSet = new Set(dedupedJobs.map((j) => j.id));
 
   // Build set of order IDs already tracked by a CNCJob so pending orders are never double-counted
   const jobOrderIds = new Set<string>();
@@ -411,57 +1055,125 @@ export function computeCNCDashboardMetrics(params: {
     if (job.order_id) jobOrderIds.add(job.order_id);
   }
 
-  // 1. Completed Jobs & Revenue: strictly actual completion/billing records (status === 'Completed')
+  // 1A. Completed Jobs & Completed Job Value (attributed strictly by original operational job date in Asia/Kolkata)
   const completedJobs = dedupedJobs.filter(
     (j) =>
       j.status === 'Completed' &&
-      isDateInBounds(getJobCompletionBillingTimestamp(j), startMs, endMs)
+      isYMDInBounds(getJobCompletionDateIST(j), bounds)
   );
-  const revenueEarned = completedJobs.reduce(
-    (sum, j) => sum + (Number(j.amount) || 0),
+  const completedJobValue = completedJobs.reduce(
+    (sum, j) => sum + Math.max(0, Number(j.amount) || 0),
     0
   );
 
-  // 2. Active / Queued / Rework Jobs: scheduled/creation workflow timestamp
+  // 1B. Uninvoiced Completed Backlog (never auto-treated as invoiced revenue)
+  const uninvoicedCompletedJobs = completedJobs.filter((j) => !isJobInvoiced(j));
+  const uninvoicedCompletedValue = uninvoicedCompletedJobs.reduce(
+    (sum, j) => sum + Math.max(0, Number(j.amount) || 0),
+    0
+  );
+
+  // 1C. Invoiced Revenue (attributed strictly by billing_date for explicitly invoiced/settled jobs)
+  const invoicedJobs = dedupedJobs.filter(
+    (j) =>
+      isJobInvoiced(j) &&
+      isYMDInBounds(getJobBillingDateIST(j), bounds)
+  );
+  const invoicedRevenue = invoicedJobs.reduce(
+    (sum, j) => sum + getJobEffectiveInvoicedAmount(j),
+    0
+  );
+  const revenueEarned = invoicedRevenue;
+
+  const outstandingInvoicedBalance = invoicedJobs.reduce((sum, j) => {
+    const summary = computeJobPaymentSummary(j, paymentTransactions);
+    return sum + summary.balanceDue;
+  }, 0);
+
+  // 1D. Received Payments (aggregated strictly from individual active payment transaction records by payment_date)
+  const allActiveTxMap = new Map<string, CNCPaymentTransaction>();
+  for (const job of dedupedJobs) {
+    for (const tx of getActivePaymentsForJob(job, paymentTransactions)) {
+      allActiveTxMap.set(tx.id, tx);
+    }
+  }
+  for (const tx of paymentTransactions || []) {
+    if (!tx || !tx.id || tx.is_voided) continue;
+    if (!activeJobIdSet.has(tx.cnc_job_id)) continue;
+    if ((Number(tx.amount) || 0) <= 0) continue;
+    allActiveTxMap.set(tx.id, tx);
+  }
+
+  const activeTxsInBounds = Array.from(allActiveTxMap.values()).filter((tx) =>
+    isYMDInBounds(toISTDateYMD(tx.payment_date), bounds)
+  );
+  const receivedPayments = activeTxsInBounds.reduce(
+    (sum, tx) => sum + Math.max(0, Number(tx.amount) || 0),
+    0
+  );
+
+  // 2. Active / Queued / Rework Jobs: scheduled/operational job_date
   const inProgressJobs = dedupedJobs.filter(
     (j) =>
       j.status === 'In Progress' &&
-      isDateInBounds(getJobActivityTimestamp(j), startMs, endMs)
+      isYMDInBounds(getJobOperationalDateIST(j), bounds)
   );
   const queuedJobs = dedupedJobs.filter(
     (j) =>
       (j.status === 'Queued' || j.status === 'Pending') &&
-      isDateInBounds(getJobActivityTimestamp(j), startMs, endMs)
+      isYMDInBounds(getJobOperationalDateIST(j), bounds)
   );
   const reworkJobs = dedupedJobs.filter(
     (j) =>
       j.status === 'Rework' &&
-      isDateInBounds(getJobActivityTimestamp(j), startMs, endMs)
+      isYMDInBounds(getJobOperationalDateIST(j), bounds)
   );
 
-  const pendingOrdersInRange = (pendingQueueOrders || []).filter((ord) => {
-    if (!ord || jobOrderIds.has(ord.id)) return false;
-    return isDateInBounds(ord.updated_at || ord.created_at, startMs, endMs);
-  });
+  const pendingOrdersInRange = !bounds.isValid
+    ? []
+    : (pendingQueueOrders || []).filter((ord) => {
+        if (!ord || (ord as any).is_deleted || (ord as any).deleted_at || jobOrderIds.has(ord.id)) {
+          return false;
+        }
+        return isYMDInBounds(toISTDateYMD(ord.created_at || ord.updated_at), bounds);
+      });
 
-  // 3. Machining Hours: strictly actual machining logs via getJobRunningMinutes
-  const machiningMinutes = dedupedJobs.reduce((sum, j) => {
-    if (!isDateInBounds(getJobMachiningTimestamp(j), startMs, endMs)) return sum;
-    return sum + getJobRunningMinutes(j);
-  }, 0);
+  // 3. Machining Hours: strictly IST calendar-date-split machining minutes (overnight-aware),
+  // separated cleanly into Small and Big machines via canonical machine classifier.
+  let machiningMinutes = 0;
+  let smallMachineMinutes = 0;
+  let bigMachineMinutes = 0;
+  if (bounds.isValid) {
+    for (const j of dedupedJobs) {
+      const mins = sumCNCJobMachiningMinutesInRange(j, startYMD, endYMD);
+      if (mins <= 0) continue;
+      machiningMinutes += mins;
+      const machineType = resolveNormalizedCNCMachine(j.machine_name);
+      if (machineType === 'Small') {
+        smallMachineMinutes += mins;
+      } else if (machineType === 'Big') {
+        bigMachineMinutes += mins;
+      }
+    }
+  }
   const machiningHours = (machiningMinutes / 60).toFixed(1);
+  const smallMachineHours = (smallMachineMinutes / 60).toFixed(1);
+  const bigMachineHours = (bigMachineMinutes / 60).toFixed(1);
 
-  // 4. Workshop Cost Structure Targets (preserving exact fixed overhead parameters & formulas)
-  const monthlyCostTarget =
-    (Number(costConfig.loanEmi) || 0) +
-    (Number(costConfig.worker1Salary) || 0) +
-    (Number(costConfig.worker2Salary) || 0) +
-    (Number(costConfig.toolsConsumables) || 0) +
-    (Number(costConfig.electricityMisc) || 0);
+  // 4. Workshop Cost Structure Targets: supports both full Admin costConfig and Manager-safe operationalTarget
+  const resolvedTarget: CNCOperationalTargetSummary = costConfig
+    ? sanitizeCostConfigToOperationalTarget(costConfig)
+    : operationalTarget || {
+        dailyBreakEvenTarget: 0,
+        recommendedDailyTarget: 0,
+        monthlyBreakEvenTotal: 0,
+        workingDaysPerMonth: 26,
+      };
 
-  const workingDays = Math.max(1, Number(costConfig.workingDays) || 26);
-  const dailyBreakEven = monthlyCostTarget / workingDays;
-  const recommendedDailyTarget = dailyBreakEven * 1.2;
+  const monthlyCostTarget = resolvedTarget.monthlyBreakEvenTotal;
+  const workingDays = Math.max(1, Number(resolvedTarget.workingDaysPerMonth) || 26);
+  const dailyBreakEven = resolvedTarget.dailyBreakEvenTarget;
+  const recommendedDailyTarget = resolvedTarget.recommendedDailyTarget;
 
   let effectiveTargetDays = 1;
   if (bounds.preset === 'today' || bounds.preset === 'yesterday') {
@@ -473,10 +1185,11 @@ export function computeCNCDashboardMetrics(params: {
     let earliestMs: number | null = null;
     for (const j of dedupedJobs) {
       const candidates = [
+        j.billing_date,
+        j.completion_date,
         j.completed_at,
         j.job_date,
         j.created_at,
-        j.updated_at,
       ];
       for (const c of candidates) {
         const ms = parseDateTimestampMs(c);
@@ -518,19 +1231,26 @@ export function computeCNCDashboardMetrics(params: {
   const toBreakEvenAmount = Math.max(0, Math.round(periodBreakEvenTarget - revenueEarned));
 
   // Tool Health remains real-time workshop bit stock/condition alerts
-  const toolsNeedingAttentionCount = (cncTools || []).filter(
-    (t) =>
+  const toolsNeedingAttentionCount = (cncTools || []).filter((t) => {
+    if (!t || (t as any).is_deleted || (t as any).deleted_at) return false;
+    return (
       t.condition === 'Needs Resharpening' ||
       t.condition === 'Worn Out' ||
       t.condition === 'Dull' ||
+      t.condition === 'Broken/Retired' ||
+      t.status === 'Out of stock' ||
+      t.status === 'Low stock' ||
       t.quantity_in_stock <= (t.min_stock_level ?? t.reorder_level ?? 1)
-  ).length;
+    );
+  }).length;
 
   const totalQualitySample = completedJobs.length + reworkJobs.length;
   const qaPassRatePct =
     totalQualitySample > 0
       ? Math.round((completedJobs.length / totalQualitySample) * 100)
       : 100;
+
+  const suspectedDuplicateClusters = detectSuspectedDuplicateCNCJobs(dedupedJobs);
 
   return {
     bounds,
@@ -540,8 +1260,20 @@ export function computeCNCDashboardMetrics(params: {
     reworkJobsCount: reworkJobs.length,
     activeQueueCount: queuedJobs.length + pendingOrdersInRange.length,
     revenueEarned,
+    completedJobValue,
+    invoicedRevenue,
+    invoicedJobsCount: invoicedJobs.length,
+    uninvoicedCompletedValue,
+    uninvoicedCompletedCount: uninvoicedCompletedJobs.length,
+    receivedPayments,
+    paymentTransactionsCount: activeTxsInBounds.length,
+    outstandingInvoicedBalance,
     machiningMinutes,
     machiningHours,
+    smallMachineMinutes,
+    smallMachineHours,
+    bigMachineMinutes,
+    bigMachineHours,
     monthlyCostTarget,
     dailyBreakEven,
     recommendedDailyTarget,
@@ -555,5 +1287,6 @@ export function computeCNCDashboardMetrics(params: {
     toBreakEvenAmount,
     toolsNeedingAttentionCount,
     qaPassRatePct,
+    suspectedDuplicateClusters,
   };
 }

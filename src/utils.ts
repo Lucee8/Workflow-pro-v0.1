@@ -2,82 +2,81 @@
  * Standard utility functions for date formatting across the application.
  */
 
+import { getKolkataDateString, parseDateTimestampMs } from './components/DateRangeFilter';
+
 /**
- * Formats any input date string or Date object to DD/MM/YYYY.
+ * Formats any input date string, Timestamp, or Date object to DD/MM/YYYY in Asia/Kolkata (IST).
  * @param dateInput The date to format.
  * @returns Standardized date string in DD/MM/YYYY format or empty string.
  */
 export function formatToDDMMYYYY(dateInput: any): string {
   if (!dateInput) return '';
-  
-  const dateStr = String(dateInput).trim();
-  
-  // If already in DD/MM/YYYY format, return as-is
-  if (/^\d{2}\/\d{2}\/\d{4}$/.test(dateStr)) {
-    return dateStr;
-  }
 
-  // Handle case where it might be in YYYY-MM-DD format
-  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    const [year, month, day] = dateStr.split('-');
-    return `${day}/${month}/${year}`;
-  }
+  if (typeof dateInput === 'string') {
+    const dateStr = dateInput.trim();
+    if (!dateStr) return '';
 
-  // Handle case where it is standard ISO/timestamp or serial
-  try {
-    const d = new Date(dateStr);
-    if (!isNaN(d.getTime())) {
-      const day = String(d.getDate()).padStart(2, '0');
-      const month = String(d.getMonth() + 1).padStart(2, '0');
-      const year = d.getFullYear();
+    // If already in DD/MM/YYYY format, return as-is
+    if (/^\d{2}\/\d{2}\/\d{4}$/.test(dateStr)) {
+      return dateStr;
+    }
+
+    // Handle pure YYYY-MM-DD calendar date directly without timezone shift
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      const [year, month, day] = dateStr.split('-');
       return `${day}/${month}/${year}`;
     }
-  } catch (e) {
+  }
+
+  // Handle ISO timestamps, Date objects, Firestore Timestamps, or epoch ms in IST
+  try {
+    const ms = parseDateTimestampMs(dateInput);
+    if (ms !== null) {
+      const [year, month, day] = getKolkataDateString(new Date(ms)).split('-');
+      return `${day}/${month}/${year}`;
+    }
+  } catch {
     // ignore parsing errors and fallback
   }
 
-  return dateStr;
+  return typeof dateInput === 'string' ? dateInput.trim() : '';
 }
 
 /**
- * Converts any date (especially DD/MM/YYYY) to YYYY-MM-DD for HTML5 date inputs.
+ * Converts any date (DD/MM/YYYY, ISO timestamp, Date, or Firestore Timestamp) to IST YYYY-MM-DD for HTML5 date inputs.
  * @param dateInput The date to convert.
  * @returns YYYY-MM-DD formatted string or empty string.
  */
 export function parseToInputDate(dateInput: any): string {
   if (!dateInput) return '';
-  
-  const dateStr = String(dateInput).trim();
-  
-  // If already in YYYY-MM-DD, return as-is
-  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    return dateStr;
-  }
 
-  // If in DD/MM/YYYY format
-  if (/^\d{2}\/\d{2}\/\d{4}$/.test(dateStr)) {
-    const [day, month, year] = dateStr.split('/');
-    return `${year}-${month}-${day}`;
-  }
+  if (typeof dateInput === 'string') {
+    const dateStr = dateInput.trim();
+    if (!dateStr) return '';
 
-  // Handle ISO string or anything with time
-  if (dateStr.includes('T')) {
-    return dateStr.split('T')[0];
-  }
+    // If already in YYYY-MM-DD, return as-is
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      return dateStr;
+    }
 
-  try {
-    const d = new Date(dateStr);
-    if (!isNaN(d.getTime())) {
-      const day = String(d.getDate()).padStart(2, '0');
-      const month = String(d.getMonth() + 1).padStart(2, '0');
-      const year = d.getFullYear();
+    // If in DD/MM/YYYY format
+    if (/^\d{2}\/\d{2}\/\d{4}$/.test(dateStr)) {
+      const [day, month, year] = dateStr.split('/');
       return `${year}-${month}-${day}`;
     }
-  } catch (e) {
+  }
+
+  // Convert ISO timestamps, Date objects, or Firestore Timestamps in Asia/Kolkata IST
+  try {
+    const ms = parseDateTimestampMs(dateInput);
+    if (ms !== null) {
+      return getKolkataDateString(new Date(ms));
+    }
+  } catch {
     // ignore
   }
 
-  return dateStr;
+  return typeof dateInput === 'string' ? dateInput.trim() : '';
 }
 
 /**
@@ -295,6 +294,8 @@ export function compressImage(
         canvas.height = Math.max(1, height);
         const ctx = canvas.getContext('2d');
         if (ctx) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(img, 0, 0, width, height);
           let compressed = canvas.toDataURL('image/jpeg', quality);
 
@@ -696,3 +697,5 @@ export function detectCategoryFromFurnitureItem(name: string): string {
 
   return 'Living Room';
 }
+
+

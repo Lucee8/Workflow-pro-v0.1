@@ -9,16 +9,20 @@ import {
   uploadJobProgramFile,
   downloadCNCProgramFile,
   openCNCProgramFile,
-  deleteCNCProgramFileFromStorage,
   validateCNCProgramFile,
   UploadProgressInfo,
 } from '../db/firebaseStorage';
 import {
   listenCNCProgramFiles,
   saveCNCProgramFileMetadata,
-  deleteCNCProgramFileMetadata,
   updateCNCJobFilesCount,
 } from '../db/firebaseService';
+import { moveToTrash } from '../db/trashService';
+import { commitMutationWithActivity } from '../db/activityService';
+import { canMoveModuleRecordToTrash } from '../permissions';
+import { formatDateDDMMYYYY } from './cncHelpers';
+import { doc } from 'firebase/firestore';
+import { db } from '../db/firebase';
 import { generateUUID } from '../db/store';
 import { auth } from '../db/firebase';
 import {
@@ -125,11 +129,13 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
   const activeJobIdRef = useRef<string>(jobId);
   activeJobIdRef.current = jobId;
   const lastReportedCountRef = useRef<number | null>(null);
+  const filesRef = useRef<CNCProgramFile[]>(files);
+  filesRef.current = files;
 
-  // Role verification: Admin, Super Admin, Manager, and CNC Workshop personnel/operators are authorized
+  // Role verification: matches firestore.rules (isCNCManager + CNC Operators)
   const isRoleAuthorized = Boolean(
     currentUser &&
-      ['super_admin', 'admin', 'manager', 'cnc_manager', 'cnc_workshop', 'cnc_operator', 'operator'].includes(
+      ['super_admin', 'admin', 'cnc_manager', 'cnc_workshop', 'cnc_operator', 'operator'].includes(
         (currentUser.role || '').toLowerCase().replace(/[\s-]+/g, '_')
       )
   );
@@ -305,41 +311,71 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
           fileUrl: result.fileUrl,
           size: result.size,
           description: targetToReplace
-            ? `Updated from v${targetToReplace.version || 1} on ${new Date().toLocaleDateString()}`
+            ? `Updated from v${targetToReplace.version || 1} on ${formatDateDDMMYYYY(new Date())}`
             : 'Initial version',
           version: newVersion,
           uploadedAt: new Date().toISOString(),
           uploadedBy: currentUser.name || 'CNC Operator',
           isActive: true,
-          previousVersionId: prevId,
+          ...(prevId ? { previousVersionId: prevId } : {}),
         };
 
-        // Persist file metadata in Firestore only if the parent job doc already exists;
-        // otherwise keep staged in state and persist immediately upon job save
+        // Persist file metadata in Firestore + RULE_BOUND_MUTATION UPLOAD activity atomically
         if (!isUnsavedJob) {
-          await saveCNCProgramFileMetadata(jobId, newRecord);
+          if (auth.currentUser) {
+            await commitMutationWithActivity(
+              (batch) => {
+                batch.set(
+                  doc(db, 'cncJobs', jobId, 'programFiles', newRecord.id),
+                  newRecord,
+                  { merge: true }
+                );
+              },
+              {
+                actor: currentUser,
+                module: 'cnc_workshop',
+                action: 'UPLOAD',
+                entityType: 'cnc_program_file',
+                entityId: newRecord.id,
+                entityLabel: newRecord.fileName,
+                summary: `Uploaded CNC program file ${newRecord.fileName} (v${newRecord.version})`,
+                proof: {
+                  collection: 'cncProgramFiles',
+                  parentId: jobId,
+                  documentId: newRecord.id,
+                },
+                metadata: {
+                  jobId,
+                  extension: newRecord.extension,
+                  version: newRecord.version,
+                  size: newRecord.size,
+                },
+              }
+            );
+          } else {
+            await saveCNCProgramFileMetadata(jobId, newRecord);
+          }
         }
 
-        // Optimistically update local files state immediately so the file is visible instantly
-        // and NEVER disappears after the 2-second upload progress bar timeout!
-        setFiles((prev) => {
-          let updated = [...prev];
-          if (targetToReplace) {
-            updated = updated.map((f) => (f.id === targetToReplace.id ? { ...f, isActive: false } : f));
-          }
-          const nextFiles = [newRecord, ...updated.filter((f) => f.id !== newRecord.id)];
-          const activeCount = nextFiles.filter((f) => f.isActive !== false).length;
-          if (onFilesCountChange) {
-            onFilesCountChange(activeCount, newRecord);
-          }
-          if (onStagedFilesChange) {
-            onStagedFilesChange(nextFiles);
-          }
-          if (!isUnsavedJob) {
-            updateCNCJobFilesCount(jobId, activeCount).catch(() => {});
-          }
-          return nextFiles;
-        });
+        // Update local files state immediately and sync parent callbacks outside updater
+        let updated = [...filesRef.current];
+        if (targetToReplace) {
+          updated = updated.map((f) => (f.id === targetToReplace.id ? { ...f, isActive: false } : f));
+        }
+        const nextFiles = [newRecord, ...updated.filter((f) => f.id !== newRecord.id)];
+        filesRef.current = nextFiles;
+        setFiles(nextFiles);
+
+        const activeCount = nextFiles.filter((f) => f.isActive !== false).length;
+        if (onFilesCountChange) {
+          onFilesCountChange(activeCount, newRecord);
+        }
+        if (onStagedFilesChange) {
+          onStagedFilesChange(nextFiles);
+        }
+        if (!isUnsavedJob) {
+          updateCNCJobFilesCount(jobId, activeCount).catch(() => {});
+        }
 
         // Mark upload as completed in queue and clean up after delay
         setUploadQueue((prev) =>
@@ -505,39 +541,48 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
   const confirmDeleteFile = async () => {
     if (!fileToDelete || !jobId) return;
 
+    if (!canMoveModuleRecordToTrash(currentUser, 'cnc_workshop', 'cnc_program_file')) {
+      setGlobalError('Permission Denied: Your role is not authorized to delete CNC program files.');
+      setFileToDelete(null);
+      return;
+    }
+
     try {
-      // 1. Delete actual file from Firebase Storage
-      if (fileToDelete.storagePath || fileToDelete.fileUrl) {
-        await deleteCNCProgramFileFromStorage(
-          fileToDelete.storagePath || fileToDelete.fileUrl
-        );
-      }
-      // 2. Delete metadata doc from Firestore subcollection if job already exists in Firestore
+      // Move program file metadata to Recently Deleted Trash without deleting the Storage binary (.dxf/.nc).
+      // Firebase Storage deletion is deferred until authorized permanent purge + reference verification.
       if (!isUnsavedJob) {
-        await deleteCNCProgramFileMetadata(jobId, fileToDelete.id);
+        await moveToTrash({
+          actor: currentUser,
+          module: 'cnc_workshop',
+          entityType: 'cnc_program_file',
+          originalId: fileToDelete.id,
+          parentId: jobId,
+          displayTitle: fileToDelete.fileName,
+          displaySubtitle: `Job ${jobId} • v${fileToDelete.version || 1}`,
+        });
       }
 
-      // Optimistically update local files state
-      setFiles((prev) => {
-        const remaining = prev.filter((f) => f.id !== fileToDelete.id);
-        const activeRemaining = remaining.filter((f) => f.isActive !== false);
-        if (onFilesCountChange) {
-          onFilesCountChange(activeRemaining.length, activeRemaining[0]);
-        }
-        if (onStagedFilesChange) {
-          onStagedFilesChange(remaining);
-        }
-        if (!isUnsavedJob) {
-          updateCNCJobFilesCount(jobId, activeRemaining.length).catch(() => {});
-        }
-        return remaining;
-      });
+      // Update local files state and notify parent outside updater
+      const remaining = filesRef.current.filter((f) => f.id !== fileToDelete.id);
+      filesRef.current = remaining;
+      setFiles(remaining);
 
-      setGlobalSuccess(`Deleted: ${fileToDelete.fileName}`);
+      const activeRemaining = remaining.filter((f) => f.isActive !== false);
+      if (onFilesCountChange) {
+        onFilesCountChange(activeRemaining.length, activeRemaining[0]);
+      }
+      if (onStagedFilesChange) {
+        onStagedFilesChange(remaining);
+      }
+      if (!isUnsavedJob) {
+        await updateCNCJobFilesCount(jobId, activeRemaining.length).catch(() => {});
+      }
+
+      setGlobalSuccess(`Moved to Trash: ${fileToDelete.fileName}`);
       setTimeout(() => setGlobalSuccess(null), 3500);
     } catch (err: any) {
       console.error('Delete file error:', err);
-      setGlobalError(err.message || 'Failed to delete file. Please retry.');
+      setGlobalError(err.message || 'Failed to move file to Trash. Please retry.');
     } finally {
       setFileToDelete(null);
     }
@@ -876,7 +921,7 @@ export const CNCProgramFiles: React.FC<CNCProgramFilesProps> = ({
                       <span>•</span>
                       <span>
                         {file.uploadedAt
-                          ? new Date(file.uploadedAt).toLocaleDateString()
+                          ? formatDateDDMMYYYY(file.uploadedAt)
                           : 'Recent'}
                       </span>
                       {file.uploadedBy && (

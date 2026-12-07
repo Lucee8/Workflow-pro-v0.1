@@ -11,6 +11,10 @@ import {
   StatusLog,  
   CNCJobType,
   CNCJobStatus,
+  CNCBillingStatus,
+  CNCPaymentMode,
+  CNCPaymentTransaction,
+  CNCReportingDateDimension,
   CNCToolType,
   CNCToolCondition,
   CNCDurationUnit,
@@ -34,13 +38,26 @@ import { SearchableToolSelect } from './SearchableToolSelect';
 import { CNCDateFilterBar } from './CNCDateFilterBar';
 import {
   CNCDashboardDatePreset,
+  buildCNCStatusCorrectionAuditBundle,
+  canRoleModifyBillingFields,
+  canRoleModifyCNCAmount,
+  canRoleModifyCostConfig,
   computeCNCDashboardMetrics,
+  computeJobPaymentSummary,
   deduplicateCNCJobs,
+  getJobCompletionDateIST,
+  getJobOperationalDateIST,
+  isJobInvoiced,
+  sanitizeCostConfigToOperationalTarget,
+  toISTDateYMD,
+  validateCNCStatusTransition,
 } from './cncDashboardDateFilter';
 import {
   CNC_QUEUE_DATE_OPTIONS,
   CNCQueueDatePreset,
+  compareCNCQueueItemsChronologically,
   matchesQueueDateAndTimeFilter,
+  resolveQueueFilterFromDashboardDrilldown,
 } from './cncQueueDateTimeFilter';
 import { getKolkataDateParts, getKolkataDateString, parseDateTimestampMs } from './DateRangeFilter';
 import {
@@ -70,6 +87,7 @@ import {
   computeOperatorJobStats,
   formatMinutesToHHMM,
   jobBelongsToOperator,
+  sumCNCJobMachiningMinutesInRange,
 } from './cncHelpers';
 
 // Duration conversion and display helpers for CNC Jobs
@@ -255,7 +273,10 @@ export default function CNCWorkshopTab({
   const allOperators = useMemo(() => getAllCNCOperators(users), [users]);
   const activeOperators = useMemo(() => getActiveCNCOperators(users), [users]);
 
-  // Jobs strictly scoped by role (Operators only see jobs assigned to them)
+  // Active, deduplicated workshop jobs (excludes soft-deleted records)
+  const activeAllCncJobs = useMemo(() => deduplicateCNCJobs(cncJobs), [cncJobs]);
+
+  // Jobs strictly scoped by role (Operators only see active jobs assigned to them)
   const scopedCncJobs = useMemo(
     () => filterJobsForUser(cncJobs, currentUser),
     [cncJobs, currentUser]
@@ -304,6 +325,7 @@ export default function CNCWorkshopTab({
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [queueDatePreset, setQueueDatePreset] = useState<CNCQueueDatePreset>('all');
+  const [queueDateDimension, setQueueDateDimension] = useState<CNCReportingDateDimension>('job_date');
   const [queueCustomStart, setQueueCustomStart] = useState<string>('');
   const [queueCustomEnd, setQueueCustomEnd] = useState<string>('');
   const [queueStartTime, setQueueStartTime] = useState<string>('');
@@ -331,10 +353,26 @@ export default function CNCWorkshopTab({
   const [timeSessions, setTimeSessions] = useState<TimeSessionDraft[]>(() => [
     createEmptyTimeSession('session_1'),
   ]);
+  const [statusOverrideReason, setStatusOverrideReason] = useState<string>('');
+  const [billingStatus, setBillingStatus] = useState<CNCBillingStatus>('uninvoiced');
+  const [billingDate, setBillingDate] = useState<string>('');
+  const [invoicedAmountInput, setInvoicedAmountInput] = useState<string>('');
+  const [invoiceRefInput, setInvoiceRefInput] = useState<string>('');
+  const [modalPaymentTransactions, setModalPaymentTransactions] = useState<CNCPaymentTransaction[]>([]);
+  const [newPaymentAmount, setNewPaymentAmount] = useState<string>('');
+  const [newPaymentDate, setNewPaymentDate] = useState<string>(() => getKolkataDateString());
+  const [newPaymentMode, setNewPaymentMode] = useState<CNCPaymentMode>('Cash');
+  const [newPaymentRef, setNewPaymentRef] = useState<string>('');
+  const [newPaymentNotes, setNewPaymentNotes] = useState<string>('');
   const [isToolModalOpen, setIsToolModalOpen] = useState(false);
   const [editingJob, setEditingJob] = useState<CNCJob | null>(null);
   const [editingTool, setEditingTool] = useState<CNCTool | null>(null);
   const [jobFormError, setJobFormError] = useState<string | null>(null);
+  const [toolFormError, setToolFormError] = useState<string | null>(null);
+  const [workshopActionBanner, setWorkshopActionBanner] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!isJobModalOpen) {
@@ -525,10 +563,17 @@ export default function CNCWorkshopTab({
     return map;
   }, [customers]);
 
-  // Only orders with requires_cnc === true and currently at CNC Wood Carving appear in the pending queue (hidden from operators until assigned)
+  // Only active orders with requires_cnc === true and currently at CNC Wood Carving appear in the pending queue (hidden from operators until assigned)
   const pendingQueueOrders = useMemo(() => {
     if (isOperator) return [];
-    return orders.filter(o => o.requires_cnc === true && o.current_status === 'CNC Wood Carving');
+    return orders.filter(
+      (o) =>
+        o &&
+        !(o as any).is_deleted &&
+        !(o as any).deleted_at &&
+        o.requires_cnc === true &&
+        o.current_status === 'CNC Wood Carving'
+    );
   }, [orders, isOperator]);
 
   // Unified Job Queue list (combines role-scoped CNC jobs and pending orders for CNC)
@@ -594,19 +639,17 @@ export default function CNCWorkshopTab({
       };
     });
 
-    // Add pending queue orders that do not have a CNC job record yet (Admins / CNC Managers only)
+    // Add pending queue orders that do not have an active CNC job record yet (Admins / CNC Managers only)
     pendingQueueOrders.forEach(ord => {
-      const alreadyHasJob = cncJobs.some(j => j.order_id === ord.id);
+      const alreadyHasJob = activeAllCncJobs.some(j => j.order_id === ord.id);
       if (!alreadyHasJob) {
-        const createdMs = ord.created_at ? parseDateTimestampMs(ord.created_at) : null;
+        const createdYMD = toISTDateYMD(ord.created_at || ord.updated_at) || '';
         items.push({
           id: `pending_ord_${ord.id}`,
           article_no: ord.article_no || 'ORD-CNC',
           customer_name: customerMap.get(ord.customer_id)?.name || '',
           jobName: '',
-          job_date: ord.created_at
-            ? (createdMs !== null ? getKolkataDateString(new Date(createdMs)) : '')
-            : getKolkataDateString(),
+          job_date: createdYMD,
           job_type: (ord.cnc_job_type as any) || 'Carving',
           machine_name: 'Small',
           tool_name: ord.cnc_tool_used || '2mm Taper',
@@ -626,13 +669,14 @@ export default function CNCWorkshopTab({
     });
 
     return items;
-  }, [scopedCncJobs, cncJobs, pendingQueueOrders, orders, customerMap]);
+  }, [scopedCncJobs, activeAllCncJobs, pendingQueueOrders, orders, customerMap]);
 
-  // Filtered queue items based on search, Date & Time filter, and statusFilter
+  // Filtered queue items based on search, Date & Time filter, Date Dimension, and statusFilter
   const hasActiveQueueFilters = Boolean(
     searchTerm.trim() ||
       statusFilter !== 'all' ||
       queueDatePreset !== 'all' ||
+      queueDateDimension !== 'job_date' ||
       queueCustomStart ||
       queueCustomEnd ||
       queueStartTime ||
@@ -643,6 +687,7 @@ export default function CNCWorkshopTab({
     setSearchTerm('');
     setStatusFilter('all');
     setQueueDatePreset('all');
+    setQueueDateDimension('job_date');
     setQueueCustomStart('');
     setQueueCustomEnd('');
     setQueueStartTime('');
@@ -689,97 +734,94 @@ export default function CNCWorkshopTab({
   };
 
   const filteredQueueItems = useMemo(() => {
-    return queueItems.filter(item => {
-      const q = searchTerm.toLowerCase();
-      const matchSearch =
-        !q ||
-        item.article_no.toLowerCase().includes(q) ||
-        item.jobName.toLowerCase().includes(q) ||
-        item.customer_name.toLowerCase().includes(q) ||
-        item.job_type.toLowerCase().includes(q) ||
-        item.machine_name.toLowerCase().includes(q) ||
-        item.tool_name.toLowerCase().includes(q) ||
-        item.operator_name.toLowerCase().includes(q);
+    return queueItems
+      .filter(item => {
+        const q = searchTerm.toLowerCase();
+        const matchSearch =
+          !q ||
+          item.article_no.toLowerCase().includes(q) ||
+          item.jobName.toLowerCase().includes(q) ||
+          item.customer_name.toLowerCase().includes(q) ||
+          item.job_type.toLowerCase().includes(q) ||
+          item.machine_name.toLowerCase().includes(q) ||
+          item.tool_name.toLowerCase().includes(q) ||
+          item.operator_name.toLowerCase().includes(q);
 
-      const matchStatus =
-        statusFilter === 'all' ||
-        (statusFilter === 'Queued' && (item.status === 'Queued' || item.status === 'Pending')) ||
-        (statusFilter === 'In Progress' && item.status === 'In Progress') ||
-        (statusFilter === 'Completed' && item.status === 'Completed');
+        const matchStatus =
+          statusFilter === 'all' ||
+          (statusFilter === 'Queued' && (item.status === 'Queued' || item.status === 'Pending')) ||
+          (statusFilter === 'In Progress' && item.status === 'In Progress') ||
+          (statusFilter === 'Completed' && item.status === 'Completed') ||
+          (statusFilter === 'Rework' && item.status === 'Rework');
 
-      const matchDateTime = matchesQueueDateAndTimeFilter(item, {
-        datePreset: queueDatePreset,
-        customStartDate: queueCustomStart,
-        customEndDate: queueCustomEnd,
-        startTime: queueStartTime,
-        endTime: queueEndTime,
-      });
+        const matchDateTime = matchesQueueDateAndTimeFilter(item, {
+          datePreset: queueDatePreset,
+          customStartDate: queueCustomStart,
+          customEndDate: queueCustomEnd,
+          startTime: queueStartTime,
+          endTime: queueEndTime,
+          dateDimension: queueDateDimension,
+        });
 
-      return matchSearch && matchStatus && matchDateTime;
-    }).sort((a, b) => (b.job_date || '').localeCompare(a.job_date || ''));
+        return matchSearch && matchStatus && matchDateTime;
+      })
+      .sort(compareCNCQueueItemsChronologically);
   }, [
     queueItems,
     searchTerm,
     statusFilter,
     queueDatePreset,
+    queueDateDimension,
     queueCustomStart,
     queueCustomEnd,
     queueStartTime,
     queueEndTime,
   ]);
 
-  // Orders that have CNC requirements or logs
+  // Orders that have CNC requirements or active CNC logs
   const cncEligibleOrders = useMemo(() => {
     return orders.filter(o => {
+      if (!o || (o as any).is_deleted || (o as any).deleted_at) return false;
       return (
         o.requires_cnc === true || 
         o.current_status === 'CNC Wood Carving' || 
         o.carpenter_sub_status === 'cnc_wood_carving' ||
-        cncJobs.some(j => j.order_id === o.id)
+        activeAllCncJobs.some(j => j.order_id === o.id)
       );
     });
-  }, [orders, cncJobs]);
+  }, [orders, activeAllCncJobs]);
 
-  // Calculate high-level Workshop Metrics (for Current Month Financial Progress & legacy references)
+  // Live current-month & tool metrics aligned with authoritative IST reporting engine
   const metrics = useMemo(() => {
-    const dedupedJobs: CNCJob[] = deduplicateCNCJobs(cncJobs);
-    const totalJobs = dedupedJobs.length;
-    const queuedJobs = dedupedJobs.filter((j: CNCJob) => j.status === 'Queued' || j.status === 'Pending').length;
-    const inProgressJobs = dedupedJobs.filter((j: CNCJob) => j.status === 'In Progress').length;
-    const completedJobs = dedupedJobs.filter((j: CNCJob) => j.status === 'Completed').length;
+    const totalJobs = activeAllCncJobs.length;
+    const queuedJobs = activeAllCncJobs.filter((j: CNCJob) => j.status === 'Queued' || j.status === 'Pending').length;
+    const inProgressJobs = activeAllCncJobs.filter((j: CNCJob) => j.status === 'In Progress').length;
+    const completedJobs = activeAllCncJobs.filter((j: CNCJob) => j.status === 'Completed').length;
 
-    // Filter current month for financial metrics
-    const [yearStr, monthStr] = selectedMonth.split('-');
-    const currentMonthJobs = dedupedJobs.filter((j: CNCJob) => {
-      if (!j.job_date) return false;
-      const [y, m] = j.job_date.split('-');
-      return y === yearStr && m === monthStr;
+    const currentMonthSnapshot = computeCNCDashboardMetrics({
+      cncJobs: activeAllCncJobs,
+      pendingQueueOrders,
+      cncTools,
+      preset: 'currentmonth',
     });
 
-    const monthRevenue = currentMonthJobs.reduce((sum: number, j: CNCJob) => sum + (Number(j.amount) || 0), 0);
-    const monthMachiningMinutes = currentMonthJobs.reduce((sum: number, j: CNCJob) => sum + getJobRunningMinutes(j), 0);
-    const monthMachiningHours = (monthMachiningMinutes / 60).toFixed(1);
-
-    // Tool health alerts
-    const toolsNeedingAttention = cncTools.filter(t => 
-      t.condition === 'Needs Resharpening' || 
-      t.condition === 'Worn Out' || 
-      t.condition === 'Dull' ||
-      (t.quantity_in_stock <= (t.min_stock_level ?? t.reorder_level ?? 1))
-    );
+    const jobOrderIds = new Set(activeAllCncJobs.map((j) => j.order_id).filter(Boolean) as string[]);
+    const unlinkedPendingOrders = pendingQueueOrders.filter((o) => !jobOrderIds.has(o.id));
 
     return {
       totalJobs,
       queuedJobs,
       inProgressJobs,
       completedJobs,
-      monthRevenue,
-      monthMachiningHours,
-      currentMonthJobsCount: currentMonthJobs.length,
-      toolsNeedingAttentionCount: toolsNeedingAttention.length,
-      activeQueueCount: pendingQueueOrders.length,
+      monthRevenue: currentMonthSnapshot.invoicedRevenue,
+      monthCompletedValue: currentMonthSnapshot.completedJobValue,
+      monthCompletedCount: currentMonthSnapshot.completedJobsCount,
+      monthMachiningHours: currentMonthSnapshot.machiningHours,
+      currentMonthJobsCount: currentMonthSnapshot.invoicedJobsCount,
+      toolsNeedingAttentionCount: currentMonthSnapshot.toolsNeedingAttentionCount,
+      activeQueueCount: unlinkedPendingOrders.length,
     };
-  }, [cncJobs, cncTools, selectedMonth, pendingQueueOrders]);
+  }, [activeAllCncJobs, cncTools, pendingQueueOrders]);
 
   // Available unique tool types for inventory filter
   const availableToolTypes = useMemo(() => {
@@ -882,9 +924,8 @@ export default function CNCWorkshopTab({
     return dailyBreakEven * 1.20;
   }, [dailyBreakEven]);
 
-  // Today's Live Date & Real Job Metrics (strictly local calendar date, zero UTC drift)
-  const todayDateObj = useMemo(() => new Date(), []);
-  const todayStr = useMemo(() => getLocalDateYYYYMMDD(todayDateObj), [todayDateObj]);
+  // Today's Live Date in Asia/Kolkata (IST)
+  const todayStr = useMemo(() => getKolkataDateString(), []);
 
   // Live multi-session Machine Running Time calculation for Record/Edit modal
   const liveSessionsEvaluation = useMemo(
@@ -898,7 +939,24 @@ export default function CNCWorkshopTab({
     [currentUser, scopedCncJobs]
   );
 
-  // Filtered jobs for Monthly / Operator / Date Report
+  // Inclusive IST date bounds for the Monthly / Date Report filter
+  const reportWindowBounds = useMemo(() => {
+    if (reportDateFilter) {
+      const ymd = toISTDateYMD(reportDateFilter);
+      return { startYMD: ymd, endYMD: ymd };
+    }
+    const [selYStr, selMStr] = selectedMonth.split('-');
+    const selY = Number(selYStr);
+    const selM = Number(selMStr);
+    if (!selY || !selM) return { startYMD: null, endYMD: null };
+    const lastDay = new Date(Date.UTC(selY, selM, 0)).getUTCDate();
+    return {
+      startYMD: `${selY}-${String(selM).padStart(2, '0')}-01`,
+      endYMD: `${selY}-${String(selM).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`,
+    };
+  }, [selectedMonth, reportDateFilter]);
+
+  // Filtered jobs for Monthly / Operator / Date Report (IST date window + active deduplicated jobs)
   const reportFilteredJobs = useMemo(() => {
     const selectedOpUser =
       reportOperatorFilter !== 'all'
@@ -907,14 +965,10 @@ export default function CNCWorkshopTab({
 
     return scopedCncJobs
       .filter((j) => {
-        if (!j.job_date) return false;
-        if (reportDateFilter) {
-          if (j.job_date !== reportDateFilter) return false;
-        } else {
-          const [y, m] = j.job_date.split('-');
-          const [selY, selM] = selectedMonth.split('-');
-          if (y !== selY || m !== selM) return false;
-        }
+        const jobYMD = getJobOperationalDateIST(j);
+        if (!jobYMD) return false;
+        if (reportWindowBounds.startYMD && jobYMD < reportWindowBounds.startYMD) return false;
+        if (reportWindowBounds.endYMD && jobYMD > reportWindowBounds.endYMD) return false;
         if (reportOperatorFilter !== 'all') {
           if (selectedOpUser) {
             return jobBelongsToOperator(j, selectedOpUser);
@@ -926,24 +980,55 @@ export default function CNCWorkshopTab({
         }
         return true;
       })
-      .sort((a, b) => (b.job_date || '').localeCompare(a.job_date || ''));
-  }, [scopedCncJobs, selectedMonth, reportDateFilter, reportOperatorFilter, allOperators]);
+      .sort((a, b) => {
+        const ymdA = getJobOperationalDateIST(a) || '';
+        const ymdB = getJobOperationalDateIST(b) || '';
+        if (ymdB !== ymdA) return ymdB.localeCompare(ymdA);
+        return (b.created_at || '').localeCompare(a.created_at || '');
+      });
+  }, [scopedCncJobs, reportWindowBounds, reportOperatorFilter, allOperators]);
 
+  // IST-date-split machining minutes in Monthly Report so overnight shifts do not bleed across days/months
   const reportTotalMinutes = useMemo(
-    () => reportFilteredJobs.reduce((sum, j) => sum + getJobRunningMinutes(j), 0),
-    [reportFilteredJobs]
+    () =>
+      reportFilteredJobs.reduce(
+        (sum, j) =>
+          sum + sumCNCJobMachiningMinutesInRange(j, reportWindowBounds.startYMD, reportWindowBounds.endYMD),
+        0
+      ),
+    [reportFilteredJobs, reportWindowBounds]
   );
 
-  const reportTotalRevenue = useMemo(
-    () => reportFilteredJobs.reduce((sum, j) => sum + (Number(j.amount) || 0), 0),
-    [reportFilteredJobs]
-  );
+  // Authoritative report billing/value separation: invoiced revenue vs total scheduled work value
+  const reportFinancialBreakdown = useMemo(() => {
+    let scheduledWorkValue = 0;
+    let completedWorkValue = 0;
+    let completedJobsCount = 0;
+    let invoicedRevenue = 0;
+    for (const j of reportFilteredJobs) {
+      const amt = Math.max(0, Number(j.amount) || 0);
+      scheduledWorkValue += amt;
+      if (j.status === 'Completed') {
+        completedJobsCount += 1;
+        completedWorkValue += amt;
+      }
+      if (isJobInvoiced(j)) {
+        invoicedRevenue +=
+          j.invoiced_amount !== undefined && j.invoiced_amount !== null
+            ? Math.max(0, Number(j.invoiced_amount) || 0)
+            : amt;
+      }
+    }
+    return { scheduledWorkValue, completedWorkValue, completedJobsCount, invoicedRevenue };
+  }, [reportFilteredJobs]);
+
+  const reportTotalRevenue = reportFinancialBreakdown.invoicedRevenue;
 
   // Date-filtered CNC Dashboard Metrics (Asia/Kolkata, deduplicated, per-metric timestamps)
   const dashboardMetrics = useMemo(
     () =>
       computeCNCDashboardMetrics({
-        cncJobs,
+        cncJobs: activeAllCncJobs,
         pendingQueueOrders,
         cncTools,
         preset: cncDatePreset,
@@ -951,7 +1036,7 @@ export default function CNCWorkshopTab({
         customEnd: cncCustomEnd,
         costConfig,
       }),
-    [cncJobs, pendingQueueOrders, cncTools, cncDatePreset, cncCustomStart, cncCustomEnd, costConfig]
+    [activeAllCncJobs, pendingQueueOrders, cncTools, cncDatePreset, cncCustomStart, cncCustomEnd, costConfig]
   );
 
   const handleApplyCNCDateFilter = (
@@ -964,6 +1049,29 @@ export default function CNCWorkshopTab({
       setCncCustomStart(nextStart);
       setCncCustomEnd(nextEnd);
     }
+  };
+
+  // KPI Click-to-Filter Drill-Down -> opens Job Queue showing the exact records counted by the KPI
+  const handleDrilldownToQueue = (
+    dimension: CNCReportingDateDimension,
+    targetStatus: string = 'all'
+  ) => {
+    const mapped = resolveQueueFilterFromDashboardDrilldown({
+      preset: cncDatePreset,
+      bounds: dashboardMetrics.bounds,
+      dateDimension: dimension,
+      statusFilter: targetStatus,
+    });
+    setSearchTerm('');
+    setQueueStartTime('');
+    setQueueEndTime('');
+    setIsQueueTimeFilterOpen(false);
+    setQueueDatePreset(mapped.datePreset);
+    setQueueCustomStart(mapped.customStartDate);
+    setQueueCustomEnd(mapped.customEndDate);
+    setQueueDateDimension(mapped.dateDimension);
+    setStatusFilter(mapped.statusFilter);
+    setActiveSubTab('queue');
   };
 
   const dashboardSectionLabels = useMemo(() => {
@@ -1075,17 +1183,15 @@ export default function CNCWorkshopTab({
     }
   }, [cncDatePreset]);
 
-  // Month-to-date Calculations
-  const currentMonthName = useMemo(() => todayDateObj.toLocaleString('default', { month: 'long' }), [todayDateObj]);
-
-  const monthCompletedJobs = useMemo(() => {
-    const [yearStr, monthStr] = selectedMonth.split('-');
-    return cncJobs.filter(j => {
-      if (!j.job_date || j.status !== 'Completed') return false;
-      const [y, m] = j.job_date.split('-');
-      return y === yearStr && m === monthStr;
-    });
-  }, [cncJobs, selectedMonth]);
+  // Month-to-date Calculations strictly in Asia/Kolkata IST
+  const currentMonthName = useMemo(
+    () =>
+      new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Kolkata',
+        month: 'long',
+      }).format(new Date()),
+    []
+  );
 
   const monthProfitLoss = useMemo(() => {
     return metrics.monthRevenue - monthlyCostTarget;
@@ -1097,18 +1203,17 @@ export default function CNCWorkshopTab({
 
   const daysWorkedCount = useMemo(() => {
     const dates = new Set<string>();
-    const [yearStr, monthStr] = selectedMonth.split('-');
-    cncJobs.forEach(j => {
-      if (j.job_date) {
-        const [y, m] = j.job_date.split('-');
-        if (y === yearStr && m === monthStr) {
-          dates.add(j.job_date);
-        }
+    const { year: curY, month: curM, day: curDay } = getKolkataDateParts();
+    const curPrefix = `${curY}-${String(curM).padStart(2, '0')}`;
+    activeAllCncJobs.forEach(j => {
+      const ymd = toISTDateYMD(j.job_date);
+      if (ymd && ymd.startsWith(curPrefix)) {
+        dates.add(ymd);
       }
     });
-    const currentDayCapped = Math.min(todayDateObj.getDate(), costConfig.workingDays);
+    const currentDayCapped = Math.min(curDay, costConfig.workingDays);
     return Math.max(dates.size, currentDayCapped);
-  }, [cncJobs, selectedMonth, todayDateObj, costConfig.workingDays]);
+  }, [activeAllCncJobs, costConfig.workingDays]);
 
   const projectedMonthRevenue = useMemo(() => {
     if (daysWorkedCount <= 0) return metrics.monthRevenue;
@@ -1120,7 +1225,7 @@ export default function CNCWorkshopTab({
   // Admin-only Cost Structure Handler
   const handleSaveCostConfig = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin) {
+    if (!canRoleModifyCostConfig(currentUser?.role)) {
       return;
     }
     setCostConfig(tempCostConfig);
@@ -1142,14 +1247,44 @@ export default function CNCWorkshopTab({
     return { id: currentUser.id, name: currentUser.name || 'Admin' };
   };
 
+  // Generate next unique sequential CNC-YYYY-NNN job number in IST
+  const generateNextCNCJobNumber = (): string => {
+    const istYear = getKolkataDateParts().year;
+    let maxSerial = 0;
+    const prefixRe = new RegExp(`^CNC-${istYear}-(\\d+)`, 'i');
+    for (const j of cncJobs) {
+      for (const candidate of [j?.job_number, j?.article_no]) {
+        if (!candidate) continue;
+        const m = String(candidate).trim().match(prefixRe);
+        if (m && m[1]) {
+          const n = parseInt(m[1], 10);
+          if (!isNaN(n) && n > maxSerial) maxSerial = n;
+        }
+      }
+    }
+    return `CNC-${istYear}-${String(maxSerial + 1).padStart(3, '0')}`;
+  };
+
   // Open modal to create a new job, optionally linked to an order
   const handleOpenNewJobModal = (order?: Order) => {
     const newJobId = `cnc_job_${generateUUID().split('-')[0]}`;
     const defaultOp = resolveDefaultOperatorForForm();
-    const localToday = getLocalDateYYYYMMDD();
+    const localToday = getKolkataDateString();
     setJobFormError(null);
+    setWorkshopActionBanner(null);
     setStagedProgramFiles([]);
     setTimeSessions([createEmptyTimeSession('session_1')]);
+    setStatusOverrideReason('');
+    setBillingStatus('uninvoiced');
+    setBillingDate(localToday);
+    setInvoicedAmountInput(order?.cnc_amount ? String(order.cnc_amount) : isOperator ? '' : '1850');
+    setInvoiceRefInput('');
+    setModalPaymentTransactions([]);
+    setNewPaymentAmount('');
+    setNewPaymentDate(localToday);
+    setNewPaymentMode('Cash');
+    setNewPaymentRef('');
+    setNewPaymentNotes('');
 
     if (order) {
       const cust = customerMap.get(order.customer_id);
@@ -1310,6 +1445,33 @@ export default function CNCWorkshopTab({
     const resolvedUploadedAt = job.uploadedAt || job.design_file_uploaded_at;
     const resolvedStoragePath = job.storagePath || '';
 
+    setStatusOverrideReason('');
+    setBillingStatus(
+      job.billing_status || (Number(job.paid_amount || 0) > 0 ? 'invoiced' : 'uninvoiced')
+    );
+    setBillingDate(
+      toISTDateYMD(job.billing_date) ||
+        job.completion_date ||
+        toISTDateYMD(job.completed_at) ||
+        getKolkataDateString()
+    );
+    setInvoicedAmountInput(
+      String(
+        job.invoiced_amount !== undefined && job.invoiced_amount !== null
+          ? job.invoiced_amount
+          : job.amount || 0
+      )
+    );
+    setInvoiceRefInput(job.invoice_ref || '');
+    setModalPaymentTransactions(
+      Array.isArray(job.payment_transactions) ? job.payment_transactions : []
+    );
+    setNewPaymentAmount('');
+    setNewPaymentDate(getKolkataDateString());
+    setNewPaymentMode('Cash');
+    setNewPaymentRef('');
+    setNewPaymentNotes('');
+
     setJobFormData({
       ...job,
       job_number: job.job_number || job.article_no || '',
@@ -1319,7 +1481,7 @@ export default function CNCWorkshopTab({
         (linkedOrder?.customer_id ? customerMap.get(linkedOrder.customer_id)?.name : '') ||
         '',
       jobName: job.jobName || '',
-      job_date: job.job_date || getLocalDateYYYYMMDD(),
+      job_date: job.job_date || getKolkataDateString(),
       job_type: (job.job_type as CNCJobType) || 'Carving',
       machine_name: job.machine_name || 'Small',
       tool_name: job.tool_name || '',
@@ -1488,7 +1650,7 @@ export default function CNCWorkshopTab({
     if (url) {
       downloadCNCProgramFile(url, name);
     } else {
-      alert(`No downloadable binary file attached for "${name}". Click "Upload File" to upload your .dxf or .nc file.`);
+      setFileUploadError(`No downloadable binary file attached for "${name}". Upload a .dxf or .nc file first.`);
     }
   };
 
@@ -1515,19 +1677,194 @@ export default function CNCWorkshopTab({
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  // Start job in queue
-  const handleStartJob = async (job: CNCJob) => {
-    const inProgressJob: CNCJob = {
-      ...job,
-      status: 'In Progress',
-    };
-    await onSaveJob(inProgressJob);
-    if (job.order_id) {
-      const targetOrder = orders.find(o => o.id === job.order_id);
-      if (targetOrder) {
-        await handleStartCNCWorking(targetOrder);
+  // Start job in queue (single atomic write whether order-linked or standalone)
+  const handleStartJobAction = async (job?: CNCJob, order?: Order) => {
+    try {
+      setWorkshopActionBanner(null);
+      if (job) {
+        const transition = validateCNCStatusTransition({
+          role: currentUser.role,
+          fromStatus: job.status,
+          toStatus: 'In Progress',
+        });
+        if (!transition.allowed) {
+          setWorkshopActionBanner({
+            type: 'error',
+            message: transition.error || 'Status transition to In Progress is not allowed.',
+          });
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const inProgressJob: CNCJob = {
+          ...job,
+          status: 'In Progress',
+          updated_at: nowIso,
+        };
+        await onSaveJob(inProgressJob);
+
+        if (order) {
+          const updatedOrder: Order = {
+            ...order,
+            requires_cnc: true,
+            cnc_status: 'in_progress',
+            current_status: 'CNC Wood Carving',
+            cnc_job_id: job.id,
+            updated_at: nowIso,
+          };
+          const log: StatusLog = {
+            id: 'log_' + generateUUID().split('-')[0],
+            order_id: order.id,
+            stage: 'CNC Wood Carving',
+            changed_by: currentUser.id,
+            changed_by_name: currentUser.name || 'CNC Supervisor',
+            changed_by_role: currentUser.role,
+            timestamp: nowIso,
+            note: `CNC carving started by ${currentUser.name}. Status: CNC working.`,
+          };
+          await onUpdateOrder(updatedOrder, log);
+        }
+        return;
       }
+
+      if (order) {
+        await handleStartCNCWorking(order);
+      }
+    } catch (err: any) {
+      setWorkshopActionBanner({
+        type: 'error',
+        message: err?.message || 'Unable to start CNC job. Check permissions and retry.',
+      });
     }
+  };
+
+  // Complete CNC job in queue / operator dashboard (sets IST completion_date, prevents duplicate writes)
+  const handleCompleteJobAction = async (job?: CNCJob, order?: Order) => {
+    try {
+      setWorkshopActionBanner(null);
+      if (order && !window.confirm(`Mark CNC carving complete for "${order.article_no}" and advance order to Assembly?`)) {
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const istToday = getKolkataDateString();
+
+      if (job) {
+        const transition = validateCNCStatusTransition({
+          role: currentUser.role,
+          fromStatus: job.status,
+          toStatus: 'Completed',
+        });
+        if (!transition.allowed) {
+          setWorkshopActionBanner({
+            type: 'error',
+            message: transition.error || 'Status transition to Completed is not allowed.',
+          });
+          return;
+        }
+        await onSaveJob({
+          ...job,
+          status: 'Completed',
+          completion_date: job.completion_date || istToday,
+          completed_at: job.completed_at || nowIso,
+          updated_at: nowIso,
+        });
+      }
+
+      if (order) {
+        if (!job) {
+          const linkedJob =
+            activeAllCncJobs.find((j) => j.id === order.cnc_job_id) ||
+            activeAllCncJobs.find((j) => j.order_id === order.id);
+          if (linkedJob) {
+            await onSaveJob({
+              ...linkedJob,
+              status: 'Completed',
+              completion_date: linkedJob.completion_date || istToday,
+              completed_at: linkedJob.completed_at || nowIso,
+              updated_at: nowIso,
+            });
+          }
+        }
+        const updatedOrder: Order = {
+          ...order,
+          requires_cnc: true,
+          cnc_status: 'completed',
+          current_status: 'Assembly',
+          stage: 'Assembly',
+          carpenter_sub_status: 'under_carpentry',
+          updated_at: nowIso,
+        };
+        const log: StatusLog = {
+          id: 'log_' + generateUUID().split('-')[0],
+          order_id: order.id,
+          stage: 'Assembly',
+          changed_by: currentUser.id,
+          changed_by_name: currentUser.name || 'CNC Supervisor',
+          changed_by_role: currentUser.role,
+          timestamp: nowIso,
+          note: `CNC Wood Carving completed by ${currentUser.name}. Order successfully forwarded to Assembly stage.`,
+        };
+        await onUpdateOrder(updatedOrder, log);
+      }
+    } catch (err: any) {
+      setWorkshopActionBanner({
+        type: 'error',
+        message: err?.message || 'Unable to complete CNC job. Check permissions and retry.',
+      });
+    }
+  };
+
+  // Record a new partial/full payment transaction in Job Modal ledger
+  const handleAddPaymentTransactionToLedger = () => {
+    setJobFormError(null);
+    if (!canRoleModifyBillingFields(currentUser?.role)) {
+      setJobFormError('Only Admin or Super Admin can record workshop payment transactions.');
+      return;
+    }
+    const amt = Math.round((Number(newPaymentAmount) || 0) * 100) / 100;
+    if (amt <= 0) {
+      setJobFormError('Enter a payment amount greater than ₹0.');
+      return;
+    }
+    const payDateYMD = toISTDateYMD(newPaymentDate) || getKolkataDateString();
+    const targetJobId = editingJob?.id || jobFormData.id || 'draft_job';
+    const newTx: CNCPaymentTransaction = {
+      id: `cnc_pay_${generateUUID().split('-')[0]}_${Date.now()}`,
+      cnc_job_id: targetJobId,
+      payment_date: payDateYMD,
+      amount: amt,
+      payment_mode: newPaymentMode,
+      reference_no: newPaymentRef.trim() || undefined,
+      notes: newPaymentNotes.trim() || undefined,
+      recorded_by: currentUser.name || currentUser.email || currentUser.id,
+      recorded_by_uid: currentUser.auth_uid || currentUser.id,
+      recorded_at: new Date().toISOString(),
+    };
+    setModalPaymentTransactions((prev) => [...prev, newTx]);
+    if (billingStatus === 'uninvoiced') {
+      setBillingStatus('invoiced');
+      if (!billingDate) setBillingDate(payDateYMD);
+    }
+    setNewPaymentAmount('');
+    setNewPaymentRef('');
+    setNewPaymentNotes('');
+  };
+
+  const handleVoidPaymentTransactionInLedger = (txId: string) => {
+    if (!canRoleModifyBillingFields(currentUser?.role)) return;
+    setModalPaymentTransactions((prev) =>
+      prev.map((tx) =>
+        tx.id === txId
+          ? {
+              ...tx,
+              is_voided: true,
+              voided_at: new Date().toISOString(),
+              voided_by: currentUser.id,
+              void_reason: 'Voided by Admin in job ledger',
+            }
+          : tx
+      )
+    );
   };
 
   // Submit CNC Job Form
@@ -1622,13 +1959,71 @@ export default function CNCWorkshopTab({
       }
     }
 
+    // Enforce RBAC job amount modification lock (CNC Managers cannot edit amount after invoicing)
+    const requestedAmount = isOperator
+      ? Number(editingJob?.amount || 0)
+      : Math.max(0, Number(jobFormData.amount) || 0);
+    if (editingJob && !isOperator) {
+      const existingAmt = Number(editingJob.amount || 0);
+      if (requestedAmount !== existingAmt) {
+        const amtCheck = canRoleModifyCNCAmount(currentUser.role, editingJob);
+        if (!amtCheck.allowed) {
+          setJobFormError(
+            amtCheck.reason || 'Amount is locked after invoicing. Request an Admin adjustment.'
+          );
+          return;
+        }
+      }
+    }
+    const finalAmount =
+      editingJob && !canRoleModifyCNCAmount(currentUser.role, editingJob).allowed
+        ? Number(editingJob.amount || 0)
+        : requestedAmount;
+
+    // Enforce RBAC CNC job status transitions & require Admin audit reason when overriding Completed status
+    const targetStatus: CNCJobStatus =
+      (jobFormData.status as CNCJobStatus) || editingJob?.status || 'In Progress';
+    const isStatusChanged = Boolean(editingJob && editingJob.status !== targetStatus);
+    let statusCorrectionPatch: Partial<CNCJob> = {};
+
+    if (editingJob && isStatusChanged) {
+      const transitionCheck = validateCNCStatusTransition({
+        role: currentUser.role,
+        fromStatus: editingJob.status,
+        toStatus: targetStatus,
+        reason: statusOverrideReason,
+        isManualFormOverride: true,
+      });
+      if (!transitionCheck.allowed) {
+        setJobFormError(transitionCheck.error || 'This status transition is not permitted for your role.');
+        return;
+      }
+      if (transitionCheck.requiresReason) {
+        const bundle = buildCNCStatusCorrectionAuditBundle({
+          job: editingJob,
+          toStatus: targetStatus,
+          reason: statusOverrideReason,
+          actor: {
+            authUid: auth.currentUser?.uid || currentUser.id,
+            userId: currentUser.id,
+            name: currentUser.name,
+            email: currentUser.email,
+            role: currentUser.role,
+          },
+          auditLogId: `audit_${generateUUID().split('-')[0]}`,
+          activityEventId: `act_${generateUUID().split('-')[0]}`,
+        });
+        statusCorrectionPatch = bundle.jobPatch;
+      }
+    }
+
     const jobId = editingJob?.id || jobFormData.id || `cnc_job_${generateUUID().split('-')[0]}`;
     const resolvedJobNo =
       editingJob?.job_number ||
       jobFormData.job_number ||
       editingJob?.article_no ||
       jobFormData.article_no ||
-      `CNC-${new Date().getFullYear()}-${String(cncJobs.length + 1).padStart(3, '0')}`;
+      generateNextCNCJobNumber();
     const resolvedArticleNo =
       editingJob?.article_no ||
       jobFormData.article_no ||
@@ -1646,18 +2041,74 @@ export default function CNCWorkshopTab({
         ? convertDurationToMinutes(desVal, desUnit)
         : Number(jobFormData.design_time_minutes) || 0;
 
-    const finalAmount = isOperator
-      ? Number(editingJob?.amount || 0)
-      : Number(jobFormData.amount) || 0;
-
     // Preserve historical customer_name without overwriting or deleting it
     const preservedCustomerName =
       editingJob?.customer_name?.trim() || jobFormData.customer_name?.trim() || undefined;
 
+    const nowIso = new Date().toISOString();
+    const istToday = getKolkataDateString();
+
+    const resolvedCompletedAt =
+      targetStatus === 'Completed'
+        ? editingJob?.completed_at || nowIso
+        : undefined;
+    const resolvedCompletionDate =
+      targetStatus === 'Completed'
+        ? editingJob?.completion_date || toISTDateYMD(resolvedCompletedAt) || istToday
+        : undefined;
+
+    // Billing & Payment ledger metadata: Admin can modify; non-Admin preserves existing Phase 1 ledger intact
+    let billingPatch: Partial<CNCJob> = {};
+    if (canRoleModifyBillingFields(currentUser.role)) {
+      const normalizedTxs = modalPaymentTransactions.map((tx) => ({
+        ...tx,
+        cnc_job_id: jobId,
+      }));
+      const parsedInvAmt = invoicedAmountInput.trim() !== ''
+        ? Math.max(0, Number(invoicedAmountInput) || 0)
+        : finalAmount;
+      const candidateBillingStatus: CNCBillingStatus =
+        billingStatus === 'uninvoiced' &&
+        normalizedTxs.some((tx) => !tx.is_voided && Number(tx.amount) > 0)
+          ? 'invoiced'
+          : billingStatus;
+      const summary = computeJobPaymentSummary(
+        {
+          ...(editingJob || {}),
+          id: jobId,
+          amount: finalAmount,
+          invoiced_amount: parsedInvAmt,
+          billing_status: candidateBillingStatus,
+          payment_transactions: normalizedTxs,
+        } as CNCJob
+      );
+
+      const computedBillingStatus: CNCBillingStatus =
+        candidateBillingStatus === 'uninvoiced' && summary.totalPaid <= 0
+          ? 'uninvoiced'
+          : summary.derivedBillingStatus;
+
+      const isBilledNow = computedBillingStatus !== 'uninvoiced';
+      billingPatch = {
+        billing_status: computedBillingStatus,
+        billing_date: isBilledNow
+          ? (toISTDateYMD(billingDate) || editingJob?.billing_date || resolvedCompletionDate || istToday)
+          : undefined,
+        invoiced_amount: isBilledNow ? parsedInvAmt : editingJob?.invoiced_amount,
+        invoice_ref: invoiceRefInput.trim() || undefined,
+        invoiced_at: isBilledNow ? (editingJob?.invoiced_at || nowIso) : editingJob?.invoiced_at,
+        invoiced_by: isBilledNow ? (editingJob?.invoiced_by || currentUser.id) : editingJob?.invoiced_by,
+        paid_amount: summary.totalPaid,
+        payment_transactions: normalizedTxs,
+      };
+    }
+
+    // Preserve ALL historical & Phase 1 fields on existing jobs before applying form updates
     const jobToSave: CNCJob = {
+      ...(editingJob || {}),
       id: jobId,
       job_number: resolvedJobNo,
-      order_id: jobFormData.order_id || selectedOrderForJob?.id || undefined,
+      order_id: jobFormData.order_id || selectedOrderForJob?.id || editingJob?.order_id || undefined,
       article_no: resolvedArticleNo,
       customer_name: preservedCustomerName,
       jobName: trimmedJobName || undefined,
@@ -1683,10 +2134,11 @@ export default function CNCWorkshopTab({
       is_overnight: finalIsOvernight,
       time_sessions: finalTimeSessions,
       amount: finalAmount,
-      status: editingJob?.status || (jobFormData.status as CNCJobStatus) || 'In Progress',
+      status: targetStatus,
       operator_id: resolvedOperatorId || undefined,
       operator_name: resolvedOperatorName,
-      job_date: jobFormData.job_date || getLocalDateYYYYMMDD(),
+      job_date: toISTDateYMD(jobFormData.job_date) || istToday,
+      completion_date: resolvedCompletionDate,
       material: resolvedMaterial.value,
       dimensions: editingJob?.dimensions || '',
       fileName: jobFormData.fileName || jobFormData.design_file_name || jobFormData.design_file || undefined,
@@ -1708,13 +2160,12 @@ export default function CNCWorkshopTab({
       design_file_size: jobFormData.fileSize ?? jobFormData.design_file_size,
       design_file_uploaded_at: jobFormData.uploadedAt || jobFormData.design_file_uploaded_at,
       notes: jobFormData.notes || '',
-      created_at: editingJob?.created_at || new Date().toISOString(),
+      created_at: editingJob?.created_at || nowIso,
       created_by: editingJob?.created_by || currentUser.id,
-      updated_at: new Date().toISOString(),
-      completed_at:
-        editingJob?.status === 'Completed'
-          ? editingJob?.completed_at || new Date().toISOString()
-          : undefined,
+      updated_at: nowIso,
+      completed_at: resolvedCompletedAt,
+      ...billingPatch,
+      ...statusCorrectionPatch,
     };
 
     try {
@@ -1771,7 +2222,7 @@ export default function CNCWorkshopTab({
           changed_by: currentUser.id,
           changed_by_name: currentUser.name || 'CNC Workshop Manager',
           changed_by_role: currentUser.role,
-          timestamp: new Date().toISOString(),
+          timestamp: nowIso,
           note: `CNC Workshop log recorded: [${jobToSave.job_type}] on ${jobToSave.machine_name}. Status: ${jobToSave.status}. Operator: ${jobToSave.operator_name}. Running Time: ${jobToSave.machine_running_time || '—'}.`,
         };
 
@@ -1782,11 +2233,14 @@ export default function CNCWorkshopTab({
     setIsJobModalOpen(false);
   };
 
-  // Start CNC Working on an order
+  // Start CNC Working on an order (deduped + excludes soft-deleted jobs)
   const handleStartCNCWorking = async (ord: Order) => {
-    let existingJob = cncJobs.find(j => j.order_id === ord.id);
+    let existingJob =
+      activeAllCncJobs.find(j => j.id === ord.cnc_job_id) ||
+      activeAllCncJobs.find(j => j.order_id === ord.id);
+    const nowIso = new Date().toISOString();
     if (!existingJob) {
-      const autoJobNo = `CNC-${new Date().getFullYear()}-${String(cncJobs.length + 1).padStart(3, '0')}`;
+      const autoJobNo = generateNextCNCJobNumber();
       const defaultOp = resolveDefaultOperatorForForm();
       const newJob: CNCJob = {
         id: `cnc_job_${generateUUID().split('-')[0]}`,
@@ -1803,14 +2257,14 @@ export default function CNCWorkshopTab({
         status: 'In Progress',
         operator_id: defaultOp.id,
         operator_name: defaultOp.name,
-        job_date: getLocalDateYYYYMMDD(),
+        job_date: getKolkataDateString(),
         material: ord.material || 'Teak Wood',
         dimensions: ord.size === 'Custom' ? (ord.custom_size || 'Custom Size') : (ord.size || 'Standard'),
         design_file: '',
         notes: ord.cnc_notes || ord.special_notes || '',
-        created_at: new Date().toISOString(),
+        created_at: nowIso,
         created_by: currentUser.id,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       };
       await onSaveJob(newJob);
       existingJob = newJob;
@@ -1818,7 +2272,7 @@ export default function CNCWorkshopTab({
       await onSaveJob({
         ...existingJob,
         status: 'In Progress',
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       });
     }
 
@@ -1828,7 +2282,7 @@ export default function CNCWorkshopTab({
       cnc_status: 'in_progress',
       current_status: 'CNC Wood Carving',
       cnc_job_id: existingJob.id,
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     };
 
     const log: StatusLog = {
@@ -1838,57 +2292,30 @@ export default function CNCWorkshopTab({
       changed_by: currentUser.id,
       changed_by_name: currentUser.name || 'CNC Supervisor',
       changed_by_role: currentUser.role,
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
       note: `CNC carving started by ${currentUser.name}. Status: CNC working.`,
     };
 
     await onUpdateOrder(updatedOrder, log);
   };
 
-  // Complete CNC and hand off to Assembly
-  const handleCompleteOrderAndMoveToAssembly = async (ord: Order) => {
-    if (!window.confirm(`Mark CNC carving complete for "${ord.article_no}" and advance order to Assembly?`)) {
-      return;
+  // Tool code generator (unique BIT-NN using max existing serial + 1)
+  const generateNextToolCode = (): string => {
+    let maxCode = 0;
+    for (const t of cncTools) {
+      const m = (t?.tool_code || '').trim().match(/^BIT-(\d+)/i);
+      if (m && m[1]) {
+        const n = parseInt(m[1], 10);
+        if (!isNaN(n) && n > maxCode) maxCode = n;
+      }
     }
-
-    const existingJob = cncJobs.find(j => j.order_id === ord.id);
-    if (existingJob) {
-      await onSaveJob({
-        ...existingJob,
-        status: 'Completed',
-        completed_at: new Date().toISOString(),
-      });
-    }
-
-    const updatedOrder: Order = {
-      ...ord,
-      requires_cnc: true,
-      cnc_status: 'completed',
-      current_status: 'Assembly',
-      stage: 'Assembly',
-      carpenter_sub_status: 'under_carpentry',
-      updated_at: new Date().toISOString(),
-    };
-
-    const log: StatusLog = {
-      id: 'log_' + generateUUID().split('-')[0],
-      order_id: ord.id,
-      stage: 'Assembly',
-      changed_by: currentUser.id,
-      changed_by_name: currentUser.name || 'CNC Supervisor',
-      changed_by_role: currentUser.role,
-      timestamp: new Date().toISOString(),
-      note: `CNC Wood Carving completed by ${currentUser.name}. Order successfully forwarded to Assembly stage.`,
-    };
-
-    await onUpdateOrder(updatedOrder, log);
+    return `BIT-${String(maxCode + 1).padStart(2, '0')}`;
   };
-
-  const handleCompleteOrderAndMoveToQC1 = handleCompleteOrderAndMoveToAssembly;
 
   // Tool Inventory Handlers
   const handleOpenNewToolModal = () => {
-    const nextCode = `BIT-${String(cncTools.length + 1).padStart(2, '0')}`;
+    const nextCode = generateNextToolCode();
+    setToolFormError(null);
     setEditingTool(null);
     setToolFormData({
       name: '',
@@ -1899,7 +2326,7 @@ export default function CNCWorkshopTab({
       condition: 'Good',
       total_run_hours: 0,
       unit_cost: 650,
-      last_replaced_date: getLocalDateYYYYMMDD(),
+      last_replaced_date: getKolkataDateString(),
       status: 'In stock',
       notes: '',
       tool_code: nextCode,
@@ -1911,6 +2338,7 @@ export default function CNCWorkshopTab({
   };
 
   const handleOpenEditToolModal = (tool: CNCTool) => {
+    setToolFormError(null);
     setEditingTool(tool);
     const calculatedStatus = getToolStatus(tool);
     setToolFormData({
@@ -1922,7 +2350,7 @@ export default function CNCWorkshopTab({
       condition: tool.condition || 'Good',
       total_run_hours: tool.total_run_hours ?? 0,
       unit_cost: tool.unit_cost ?? 0,
-      last_replaced_date: tool.last_replaced_date || (tool.updated_at ? tool.updated_at.split('T')[0] : ''),
+      last_replaced_date: tool.last_replaced_date || (tool.updated_at ? toISTDateYMD(tool.updated_at) || '' : ''),
       status: (tool.status === 'In stock' || tool.status === 'Low stock' || tool.status === 'Out of stock')
         ? (tool.status as 'In stock' | 'Low stock' | 'Out of stock')
         : calculatedStatus,
@@ -1937,12 +2365,13 @@ export default function CNCWorkshopTab({
 
   const handleSubmitToolForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    setToolFormError(null);
     if (!toolFormData.name?.trim()) {
-      alert('Tool Name is required.');
+      setToolFormError('Tool Name is required.');
       return;
     }
     if (!toolFormData.tool_type?.trim()) {
-      alert('Tool Type is required.');
+      setToolFormError('Tool Type is required.');
       return;
     }
 
@@ -1959,7 +2388,7 @@ export default function CNCWorkshopTab({
 
     const toolToSave: CNCTool = {
       id: toolId,
-      tool_code: editingTool?.tool_code || toolFormData.tool_code || `BIT-${String(cncTools.length + 1).padStart(2, '0')}`,
+      tool_code: editingTool?.tool_code || toolFormData.tool_code || generateNextToolCode(),
       diameter_mm: editingTool?.diameter_mm || toolFormData.diameter_mm || '',
       shank_mm: editingTool?.shank_mm || toolFormData.shank_mm || '',
       reorder_level: minStock,
@@ -1971,14 +2400,18 @@ export default function CNCWorkshopTab({
       condition: (toolFormData.condition as CNCToolCondition) || 'Good',
       total_run_hours: Number(toolFormData.total_run_hours) || 0,
       unit_cost: Number(toolFormData.unit_cost) || 0,
-      last_replaced_date: toolFormData.last_replaced_date || getLocalDateYYYYMMDD(),
+      last_replaced_date: toolFormData.last_replaced_date || getKolkataDateString(),
       status: finalStatus,
       notes: toolFormData.notes?.trim() || '',
       updated_at: new Date().toISOString(),
     };
 
-    await onSaveTool(toolToSave);
-    setIsToolModalOpen(false);
+    try {
+      await onSaveTool(toolToSave);
+      setIsToolModalOpen(false);
+    } catch (err: any) {
+      setToolFormError(err?.message || 'Unable to save tool record. Please check permissions and retry.');
+    }
   };
 
   // Admin Operator Management Handlers
@@ -2443,6 +2876,26 @@ export default function CNCWorkshopTab({
         )}
       </div>
 
+      {workshopActionBanner && (
+        <div
+          className={`px-4 py-3 rounded-xl border text-xs font-semibold flex items-center justify-between gap-3 ${
+            workshopActionBanner.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          <span>{workshopActionBanner.message}</span>
+          <button
+            type="button"
+            onClick={() => setWorkshopActionBanner(null)}
+            className="p-0.5 hover:opacity-75 cursor-pointer"
+            aria-label="Dismiss workshop message"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* OPERATOR PERSONAL DASHBOARD (Strictly non-financial, scoped to logged-in Operator) */}
       {canAccessOperatorDashboard && activeSubTab === 'operator_dashboard' && (
         <div className="space-y-5">
@@ -2512,7 +2965,9 @@ export default function CNCWorkshopTab({
               </button>
             </div>
             <div className="divide-y divide-stone-100">
-              {operatorMetrics.assignedJobs.slice(0, 8).map((job) => (
+              {operatorMetrics.assignedJobs.slice(0, 8).map((job) => {
+                const linkedOrd = orders.find((o) => o.id === job.order_id);
+                return (
                 <div key={job.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-stone-50/70">
                   <div className="space-y-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -2548,7 +3003,7 @@ export default function CNCWorkshopTab({
                     {job.status !== 'In Progress' && job.status !== 'Completed' && (
                       <button
                         type="button"
-                        onClick={() => handleStartJob(job)}
+                        onClick={() => handleStartJobAction(job, linkedOrd)}
                         className="px-3 py-1.5 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
                       >
                         <Play size={12} />
@@ -2558,14 +3013,7 @@ export default function CNCWorkshopTab({
                     {job.status === 'In Progress' && (
                       <button
                         type="button"
-                        onClick={() =>
-                          onSaveJob({
-                            ...job,
-                            status: 'Completed',
-                            completed_at: new Date().toISOString(),
-                            updated_at: new Date().toISOString(),
-                          })
-                        }
+                        onClick={() => handleCompleteJobAction(job, linkedOrd)}
                         className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
                       >
                         <CheckCircle2 size={12} />
@@ -2581,7 +3029,8 @@ export default function CNCWorkshopTab({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
               {operatorMetrics.assignedJobs.length === 0 && (
                 <div className="p-8 text-center text-xs text-stone-400">
                   No CNC jobs assigned to your account yet. Click &ldquo;Record My CNC Job&rdquo; to log a floor job.
@@ -2597,9 +3046,14 @@ export default function CNCWorkshopTab({
         <div className="space-y-6">
           {/* 4 Top KPI Cards (Desktop 4 cols, Mobile 2×2 grid) */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4">
-            {/* Card 1: Today's Revenue */}
-            <div className="bg-white p-4 rounded-2xl border border-stone-200/80 shadow-xs flex flex-col justify-between">
-              <div className="flex items-center justify-between">
+            {/* Card 1: Invoiced Revenue (Click to filter Queue by Billing Date) */}
+            <button
+              type="button"
+              onClick={() => handleDrilldownToQueue('billing_date', 'all')}
+              className="bg-white p-4 rounded-2xl border border-stone-200/80 hover:border-teal-300 shadow-xs flex flex-col justify-between text-left transition cursor-pointer"
+              title="Click to inspect invoiced jobs counted in this KPI"
+            >
+              <div className="flex items-center justify-between w-full">
                 <span className="text-[10px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider">
                   {dashboardSectionLabels.revenueTitle}
                 </span>
@@ -2623,10 +3077,13 @@ export default function CNCWorkshopTab({
                   </span>
                 </div>
               </div>
-              <div className="text-[11px] text-slate-500 font-medium">
-                vs ₹{Math.round(dashboardMetrics.periodBreakEvenTarget).toLocaleString('en-IN')} break-even target
+              <div className="text-[11px] text-slate-500 font-medium space-y-0.5">
+                <div>vs ₹{Math.round(dashboardMetrics.periodBreakEvenTarget).toLocaleString('en-IN')} break-even target</div>
+                <div className="text-[10px] text-slate-400">
+                  Paid ₹{dashboardMetrics.receivedPayments.toLocaleString('en-IN')} • Due ₹{dashboardMetrics.outstandingInvoicedBalance.toLocaleString('en-IN')}
+                </div>
               </div>
-            </div>
+            </button>
 
             {/* Card 2: Target Achievement */}
             <div className="bg-white p-4 rounded-2xl border border-stone-200/80 shadow-xs flex flex-col justify-between">
@@ -2667,9 +3124,14 @@ export default function CNCWorkshopTab({
               </div>
             </div>
 
-            {/* Card 3: Active Daily Jobs */}
-            <div className="bg-white p-4 rounded-2xl border border-stone-200/80 shadow-xs flex flex-col justify-between">
-              <div className="flex items-center justify-between">
+            {/* Card 3: Active Daily Jobs (Click to filter Queue by Completed operational Job Date) */}
+            <button
+              type="button"
+              onClick={() => handleDrilldownToQueue('completion_date', 'Completed')}
+              className="bg-white p-4 rounded-2xl border border-stone-200/80 hover:border-teal-300 shadow-xs flex flex-col justify-between text-left transition cursor-pointer"
+              title="Click to open completed jobs for this operational date range in Job Queue"
+            >
+              <div className="flex items-center justify-between w-full">
                 <span className="text-[10px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider">
                   {dashboardSectionLabels.jobsTitle}
                 </span>
@@ -2691,9 +3153,9 @@ export default function CNCWorkshopTab({
                   {dashboardMetrics.inProgressJobsCount} in progress
                 </span>
                 <span>•</span>
-                <span className="text-slate-500">{dashboardMetrics.queuedJobsCount} queued</span>
+                <span className="text-slate-500">{dashboardMetrics.activeQueueCount} queued</span>
               </div>
-            </div>
+            </button>
 
             {/* Card 4: Today's Net Status */}
             <div className="bg-white p-4 rounded-2xl border border-stone-200/80 shadow-xs flex flex-col justify-between">
@@ -2940,9 +3402,13 @@ export default function CNCWorkshopTab({
                   </button>
                 </div>
 
-                {/* 4 Cards (2x2 Grid) */}
+                {/* Production Overview KPI Cards */}
                 <div className="grid grid-cols-2 gap-3">
-                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => handleDrilldownToQueue('job_date', 'Queued')}
+                    className="bg-slate-50/80 hover:bg-slate-100/80 border border-slate-200/70 hover:border-teal-300 p-3.5 rounded-xl text-left transition cursor-pointer"
+                  >
                     <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
                       <span className="w-2 h-2 rounded-full bg-amber-500" />
                       <span>Active Queue</span>
@@ -2953,9 +3419,13 @@ export default function CNCWorkshopTab({
                     <div className="text-[11px] text-amber-800 font-medium mt-0.5">
                       {dashboardMetrics.inProgressJobsCount} currently carving
                     </div>
-                  </div>
+                  </button>
 
-                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => handleDrilldownToQueue('completion_date', 'Completed')}
+                    className="bg-slate-50/80 hover:bg-slate-100/80 border border-slate-200/70 hover:border-teal-300 p-3.5 rounded-xl text-left transition cursor-pointer"
+                  >
                     <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
                       <span className="w-2 h-2 rounded-full bg-emerald-500" />
                       <span>Completed ({dashboardSectionLabels.overviewCompletedTag})</span>
@@ -2966,33 +3436,70 @@ export default function CNCWorkshopTab({
                     <div className="text-[11px] text-emerald-700 font-medium mt-0.5">
                       {dashboardMetrics.qaPassRatePct}% QA pass rate
                     </div>
-                  </div>
+                  </button>
 
-                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                      <Clock size={13} className="text-teal-600" />
-                      <span>Machining Hours</span>
+                  <button
+                    type="button"
+                    onClick={() => handleDrilldownToQueue('job_date', 'all')}
+                    className="bg-slate-50/80 hover:bg-teal-50/40 border border-slate-200/70 hover:border-teal-300 p-3.5 rounded-xl text-left transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-1.5 text-xs font-bold text-slate-700">
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <Clock size={13} className="text-teal-600 shrink-0" />
+                        <span className="truncate">Small Machine Hours</span>
+                      </span>
+                      <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200/70 shrink-0">
+                        Small
+                      </span>
                     </div>
                     <div className="text-2xl font-black text-slate-900 mt-1 font-display">
-                      {dashboardMetrics.machiningHours} <span className="text-xs text-slate-500 font-normal">hrs</span>
+                      {dashboardMetrics.smallMachineHours} <span className="text-xs text-slate-500 font-normal">hrs</span>
                     </div>
                     <div className="text-[11px] text-slate-500 font-medium mt-0.5">
                       {dashboardSectionLabels.machiningSubtitle}
                     </div>
-                  </div>
+                  </button>
 
-                  <div className="bg-slate-50/80 border border-slate-200/70 p-3.5 rounded-xl">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                      <AlertTriangle size={13} className={dashboardMetrics.toolsNeedingAttentionCount > 0 ? 'text-rose-500' : 'text-emerald-600'} />
-                      <span>Tool Health</span>
+                  <button
+                    type="button"
+                    onClick={() => handleDrilldownToQueue('job_date', 'all')}
+                    className="bg-slate-50/80 hover:bg-slate-100/90 border border-slate-200/70 hover:border-slate-400 p-3.5 rounded-xl text-left transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-1.5 text-xs font-bold text-slate-700">
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <Clock size={13} className="text-slate-600 shrink-0" />
+                        <span className="truncate">Big Machine Hours</span>
+                      </span>
+                      <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-700 border border-slate-300/70 shrink-0">
+                        Big
+                      </span>
                     </div>
                     <div className="text-2xl font-black text-slate-900 mt-1 font-display">
+                      {dashboardMetrics.bigMachineHours} <span className="text-xs text-slate-500 font-normal">hrs</span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 font-medium mt-0.5">
+                      {dashboardSectionLabels.machiningSubtitle}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveSubTab('inventory')}
+                    className="col-span-2 bg-slate-50/80 hover:bg-slate-100/80 border border-slate-200/70 hover:border-teal-300 p-3.5 rounded-xl text-left transition cursor-pointer flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                        <AlertTriangle size={13} className={dashboardMetrics.toolsNeedingAttentionCount > 0 ? 'text-rose-500' : 'text-emerald-600'} />
+                        <span>Tool Health</span>
+                      </div>
+                      <div className="text-[11px] font-medium mt-0.5 truncate text-slate-500">
+                        {dashboardMetrics.toolsNeedingAttentionCount > 0 ? 'Bit wear threshold reached' : 'All tools within safe tolerances'}
+                      </div>
+                    </div>
+                    <div className="text-2xl font-black text-slate-900 font-display shrink-0">
                       {dashboardMetrics.toolsNeedingAttentionCount} <span className="text-xs text-slate-500 font-normal">Alert{dashboardMetrics.toolsNeedingAttentionCount !== 1 ? 's' : ''}</span>
                     </div>
-                    <div className="text-[11px] font-medium mt-0.5 truncate text-slate-500">
-                      {dashboardMetrics.toolsNeedingAttentionCount > 0 ? 'Bit wear threshold reached' : 'All tools within safe tolerances'}
-                    </div>
-                  </div>
+                  </button>
                 </div>
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] text-slate-500 pt-1 border-t border-stone-100">
@@ -3049,9 +3556,12 @@ export default function CNCWorkshopTab({
                 {/* 4 Stat Boxes */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
-                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Total Revenue</div>
+                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Invoiced Revenue</div>
                     <div className="text-base font-black text-slate-900 mt-1 font-display">
                       ₹{metrics.monthRevenue.toLocaleString('en-IN')}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      Completed work: ₹{metrics.monthCompletedValue.toLocaleString('en-IN')}
                     </div>
                   </div>
 
@@ -3074,7 +3584,10 @@ export default function CNCWorkshopTab({
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
                     <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Jobs Billed</div>
                     <div className="text-base font-black text-slate-900 mt-1 font-display">
-                      {metrics.currentMonthJobsCount} jobs
+                      {metrics.currentMonthJobsCount} billed
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      {metrics.monthCompletedCount} completed
                     </div>
                   </div>
                 </div>
@@ -3203,14 +3716,18 @@ export default function CNCWorkshopTab({
                     <span className="text-slate-600 font-medium">Loan EMI:</span>
                     <span className="font-bold text-slate-900">₹{costConfig.loanEmi.toLocaleString('en-IN')}</span>
                   </div>
-                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
-                    <span className="text-slate-600 font-medium">Worker 1 Salary:</span>
-                    <span className="font-bold text-slate-900">₹{costConfig.worker1Salary.toLocaleString('en-IN')}</span>
-                  </div>
-                  <div className="flex items-center justify-between py-1 border-b border-stone-100">
-                    <span className="text-slate-600 font-medium">Worker 2 Salary:</span>
-                    <span className="font-bold text-slate-900">₹{costConfig.worker2Salary.toLocaleString('en-IN')}</span>
-                  </div>
+                  {isAdmin && (
+                    <>
+                      <div className="flex items-center justify-between py-1 border-b border-stone-100">
+                        <span className="text-slate-600 font-medium">Worker 1 Salary:</span>
+                        <span className="font-bold text-slate-900">₹{costConfig.worker1Salary.toLocaleString('en-IN')}</span>
+                      </div>
+                      <div className="flex items-center justify-between py-1 border-b border-stone-100">
+                        <span className="text-slate-600 font-medium">Worker 2 Salary:</span>
+                        <span className="font-bold text-slate-900">₹{costConfig.worker2Salary.toLocaleString('en-IN')}</span>
+                      </div>
+                    </>
+                  )}
                   <div className="flex items-center justify-between py-1 border-b border-stone-100">
                     <span className="text-slate-600 font-medium">Tools & Consumables:</span>
                     <span className="font-bold text-slate-900">₹{costConfig.toolsConsumables.toLocaleString('en-IN')}</span>
@@ -3323,6 +3840,21 @@ export default function CNCWorkshopTab({
                         : 'Time'}
                     </span>
                   </button>
+                  <select
+                    aria-label="Filter Job Queue by Date Dimension"
+                    value={queueDateDimension}
+                    onChange={(e) => setQueueDateDimension(e.target.value as CNCReportingDateDimension)}
+                    className={`px-2.5 py-2 border rounded-xl text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-teal-700 cursor-pointer ${
+                      queueDateDimension !== 'job_date'
+                        ? 'bg-teal-50 border-teal-300 text-[#115e59]'
+                        : 'bg-stone-50 border-stone-200 text-stone-700 focus:bg-white'
+                    }`}
+                  >
+                    <option value="job_date">By Work Date</option>
+                    <option value="completion_date">By Completion Date</option>
+                    <option value="billing_date">By Billing Date</option>
+                    <option value="payment_date">By Payment Date</option>
+                  </select>
                 </div>
 
                 <select
@@ -3335,6 +3867,7 @@ export default function CNCWorkshopTab({
                   <option value="Queued">Queued</option>
                   <option value="In Progress">In Progress</option>
                   <option value="Completed">Completed</option>
+                  <option value="Rework">Rework</option>
                 </select>
 
                 {hasActiveQueueFilters && (
@@ -3507,6 +4040,22 @@ export default function CNCWorkshopTab({
                 </button>
 
                 <select
+                  aria-label="Filter Job Queue by Date Dimension"
+                  value={queueDateDimension}
+                  onChange={(e) => setQueueDateDimension(e.target.value as CNCReportingDateDimension)}
+                  className={`py-1 px-2 border rounded-lg text-xs font-semibold focus:outline-none ${
+                    queueDateDimension !== 'job_date'
+                      ? 'bg-teal-50 border-teal-300 text-[#115e59]'
+                      : 'bg-stone-50 border-stone-200 text-stone-700 focus:bg-white'
+                  }`}
+                >
+                  <option value="job_date">Work Date</option>
+                  <option value="completion_date">Completion</option>
+                  <option value="billing_date">Billing</option>
+                  <option value="payment_date">Payment</option>
+                </select>
+
+                <select
                   aria-label="Filter Job Queue by Status"
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
@@ -3516,6 +4065,7 @@ export default function CNCWorkshopTab({
                   <option value="Queued">Queued</option>
                   <option value="In Progress">In Progress</option>
                   <option value="Completed">Completed</option>
+                  <option value="Rework">Rework</option>
                 </select>
 
                 {hasActiveQueueFilters && (
@@ -3693,11 +4243,7 @@ export default function CNCWorkshopTab({
                         {item.status !== 'In Progress' && item.status !== 'Completed' && (
                           <button
                             onClick={async () => {
-                              if (item.rawJob) {
-                                await handleStartJob(item.rawJob);
-                              } else if (item.rawOrder) {
-                                await handleStartCNCWorking(item.rawOrder);
-                              }
+                              await handleStartJobAction(item.rawJob, item.rawOrder);
                             }}
                             className="px-2.5 py-1 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer shadow-2xs"
                           >
@@ -3708,17 +4254,7 @@ export default function CNCWorkshopTab({
                         {item.status === 'In Progress' && (
                           <button
                             onClick={async () => {
-                              if (item.rawOrder) {
-                                await handleCompleteOrderAndMoveToQC1(item.rawOrder);
-                              }
-                              if (item.rawJob) {
-                                await onSaveJob({
-                                  ...item.rawJob,
-                                  status: 'Completed',
-                                  completed_at: new Date().toISOString(),
-                                  updated_at: new Date().toISOString(),
-                                });
-                              }
+                              await handleCompleteJobAction(item.rawJob, item.rawOrder);
                             }}
                             className="px-2.5 py-1 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer shadow-2xs"
                           >
@@ -3739,7 +4275,19 @@ export default function CNCWorkshopTab({
                                 onClick={async () => {
                                   const jobTitle = item.article_no || item.rawJob?.job_number || 'this CNC job';
                                   if (window.confirm(`Are you sure you want to delete CNC job "${jobTitle}"?`)) {
-                                    await onDeleteJob(item.rawJob!.id);
+                                    try {
+                                      setWorkshopActionBanner(null);
+                                      await onDeleteJob(item.rawJob!.id);
+                                      setWorkshopActionBanner({
+                                        type: 'success',
+                                        message: `Moved CNC job "${jobTitle}" to Trash.`,
+                                      });
+                                    } catch (err: any) {
+                                      setWorkshopActionBanner({
+                                        type: 'error',
+                                        message: err?.message || `Failed to delete CNC job "${jobTitle}".`,
+                                      });
+                                    }
                                   }
                                 }}
                                 className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer"
@@ -4118,14 +4666,14 @@ export default function CNCWorkshopTab({
                             {createdAt && (
                               <div>
                                 <span className="text-[9px] font-bold text-stone-400 uppercase tracking-wider block">Created Date</span>
-                                <span className="font-medium text-stone-800 truncate block">{formatToDDMMYYYY(createdAt.split('T')[0])}</span>
+                                <span className="font-medium text-stone-800 truncate block">{formatToDDMMYYYY(createdAt)}</span>
                               </div>
                             )}
 
                             {completedAt && (
                               <div>
                                 <span className="text-[9px] font-bold text-stone-400 uppercase tracking-wider block">Completed At</span>
-                                <span className="font-medium text-emerald-800 truncate block">{formatToDDMMYYYY(completedAt.split('T')[0])}</span>
+                                <span className="font-medium text-emerald-800 truncate block">{formatToDDMMYYYY(completedAt)}</span>
                               </div>
                             )}
 
@@ -4146,11 +4694,7 @@ export default function CNCWorkshopTab({
                             type="button"
                             onClick={async (e) => {
                               e.stopPropagation();
-                              if (item.rawJob) {
-                                await handleStartJob(item.rawJob);
-                              } else if (item.rawOrder) {
-                                await handleStartCNCWorking(item.rawOrder);
-                              }
+                              await handleStartJobAction(item.rawJob, item.rawOrder);
                             }}
                             className="flex-1 py-2 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer shadow-2xs min-w-[70px]"
                           >
@@ -4164,16 +4708,7 @@ export default function CNCWorkshopTab({
                             type="button"
                             onClick={async (e) => {
                               e.stopPropagation();
-                              if (item.rawOrder) {
-                                await handleCompleteOrderAndMoveToQC1(item.rawOrder);
-                              }
-                              if (item.rawJob) {
-                                await onSaveJob({
-                                  ...item.rawJob,
-                                  status: 'Completed',
-                                  completed_at: new Date().toISOString(),
-                                });
-                              }
+                              await handleCompleteJobAction(item.rawJob, item.rawOrder);
                             }}
                             className="flex-1 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer shadow-2xs min-w-[85px]"
                           >
@@ -4185,16 +4720,7 @@ export default function CNCWorkshopTab({
                             type="button"
                             onClick={async (e) => {
                               e.stopPropagation();
-                              if (item.rawJob) {
-                                await onSaveJob({
-                                  ...item.rawJob,
-                                  status: 'Completed',
-                                  completed_at: new Date().toISOString(),
-                                });
-                              }
-                              if (item.rawOrder) {
-                                await handleCompleteOrderAndMoveToQC1(item.rawOrder);
-                              }
+                              await handleCompleteJobAction(item.rawJob, item.rawOrder);
                             }}
                             className="flex-1 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300/80 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer min-w-[85px]"
                           >
@@ -4228,7 +4754,19 @@ export default function CNCWorkshopTab({
                                   e.stopPropagation();
                                   const jobTitle = item.article_no || item.rawJob?.job_number || 'this CNC job';
                                   if (window.confirm(`Are you sure you want to delete CNC job "${jobTitle}"?`)) {
-                                    await onDeleteJob(item.rawJob!.id);
+                                    try {
+                                      setWorkshopActionBanner(null);
+                                      await onDeleteJob(item.rawJob!.id);
+                                      setWorkshopActionBanner({
+                                        type: 'success',
+                                        message: `Moved CNC job "${jobTitle}" to Trash.`,
+                                      });
+                                    } catch (err: any) {
+                                      setWorkshopActionBanner({
+                                        type: 'error',
+                                        message: err?.message || `Failed to delete CNC job "${jobTitle}".`,
+                                      });
+                                    }
                                   }
                                 }}
                                 className="flex-1 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer min-w-[70px]"
@@ -4494,7 +5032,7 @@ export default function CNCWorkshopTab({
                         <td className="py-3 px-3 text-slate-600 whitespace-nowrap">
                           {tool.last_replaced_date
                             ? formatToDDMMYYYY(tool.last_replaced_date)
-                            : (tool.updated_at ? formatToDDMMYYYY(tool.updated_at.split('T')[0]) : '—')}
+                            : (tool.updated_at ? formatToDDMMYYYY(tool.updated_at) : '—')}
                         </td>
 
                         {/* 9. Status */}
@@ -4528,9 +5066,21 @@ export default function CNCWorkshopTab({
                               <Pencil size={13} />
                             </button>
                             <button
-                              onClick={() => {
+                              onClick={async () => {
                                 if (window.confirm(`Delete tool "${tool.name}"?`)) {
-                                  onDeleteTool(tool.id);
+                                  try {
+                                    setWorkshopActionBanner(null);
+                                    await onDeleteTool(tool.id);
+                                    setWorkshopActionBanner({
+                                      type: 'success',
+                                      message: `Moved tool "${tool.name}" to Trash.`,
+                                    });
+                                  } catch (err: any) {
+                                    setWorkshopActionBanner({
+                                      type: 'error',
+                                      message: err?.message || `Failed to delete tool "${tool.name}".`,
+                                    });
+                                  }
                                 }
                               }}
                               className="p-1.5 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
@@ -4721,7 +5271,7 @@ export default function CNCWorkshopTab({
                           <span className="font-semibold text-slate-800">
                             {tool.last_replaced_date
                               ? formatToDDMMYYYY(tool.last_replaced_date)
-                              : (tool.updated_at ? formatToDDMMYYYY(tool.updated_at.split('T')[0]) : '—')}
+                              : (tool.updated_at ? formatToDDMMYYYY(tool.updated_at) : '—')}
                           </span>
                         </div>
                       </div>
@@ -4740,9 +5290,21 @@ export default function CNCWorkshopTab({
                       <div className="flex items-center justify-between pt-1 border-t border-stone-200/60">
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={async () => {
                             if (window.confirm(`Delete tool "${tool.name}"?`)) {
-                              onDeleteTool(tool.id);
+                              try {
+                                setWorkshopActionBanner(null);
+                                await onDeleteTool(tool.id);
+                                setWorkshopActionBanner({
+                                  type: 'success',
+                                  message: `Moved tool "${tool.name}" to Trash.`,
+                                });
+                              } catch (err: any) {
+                                setWorkshopActionBanner({
+                                  type: 'error',
+                                  message: err?.message || `Failed to delete tool "${tool.name}".`,
+                                });
+                              }
                             }
                           }}
                           className="text-rose-600 hover:text-rose-700 font-semibold text-xs flex items-center gap-1 cursor-pointer py-1"
@@ -4868,18 +5430,20 @@ export default function CNCWorkshopTab({
               <div className="text-3xl font-black text-stone-900 mt-2 font-display">
                 {reportFilteredJobs.length}
               </div>
-              <span className="text-[11px] text-stone-400 mt-1 block">
-                {reportDateFilter ? `On ${formatDateDDMMYYYY(reportDateFilter)}` : `In month ${selectedMonth}`}
+              <span className="text-[11px] text-stone-500 mt-1 block">
+                {reportFinancialBreakdown.completedJobsCount} completed • {reportDateFilter ? `On ${formatDateDDMMYYYY(reportDateFilter)}` : `In month ${selectedMonth}`}
               </span>
             </div>
 
             {canViewTotalRevenue && (
               <div className="bg-white p-5 rounded-2xl border border-stone-200 shadow-xs">
-                <span className="text-xs text-stone-500 font-semibold block">Total Workshop Revenue</span>
+                <span className="text-xs text-stone-500 font-semibold block">Invoiced Workshop Revenue</span>
                 <div className="text-3xl font-black text-emerald-700 mt-2 font-display">
                   ₹{reportTotalRevenue.toLocaleString('en-IN')}
                 </div>
-                <span className="text-[11px] text-stone-400 mt-1 block">Separate CNC workshop financial balance</span>
+                <span className="text-[11px] text-stone-500 mt-1 block">
+                  Completed: ₹{reportFinancialBreakdown.completedWorkValue.toLocaleString('en-IN')} • Work value: ₹{reportFinancialBreakdown.scheduledWorkValue.toLocaleString('en-IN')}
+                </span>
               </div>
             )}
 
@@ -4926,7 +5490,7 @@ export default function CNCWorkshopTab({
                 <tbody className="divide-y divide-stone-200">
                   {reportFilteredJobs.map(j => (
                     <tr key={j.id} className="hover:bg-stone-50">
-                      <td className="p-3 font-semibold text-stone-700 whitespace-nowrap">{formatDateDDMMYYYY(j.job_date)}</td>
+                      <td className="p-3 font-semibold text-stone-700 whitespace-nowrap">{formatDateDDMMYYYY(getJobOperationalDateIST(j) || j.job_date || j.created_at)}</td>
                       <td className="p-3 font-bold text-cyan-900 font-mono">{j.article_no || j.job_number}</td>
                       <td className="p-3 font-semibold text-stone-700">{j.operator_name || 'Unassigned'}</td>
                       <td className="p-3">
@@ -5077,7 +5641,7 @@ export default function CNCWorkshopTab({
                       return matchSearch && matchStatus;
                     })
                     .map((op) => {
-                      const opStats = computeOperatorJobStats(op, cncJobs);
+                      const opStats = computeOperatorJobStats(op, activeAllCncJobs);
                       const isActive = isUserActiveStatus(op);
                       return (
                         <tr key={op.id} className="hover:bg-stone-50/70 transition">
@@ -5320,7 +5884,7 @@ export default function CNCWorkshopTab({
 
       {/* MODAL: INSPECT OPERATOR ASSIGNED JOBS (ADMIN ONLY) */}
       {canManageOperators && selectedOperatorForInspect && (() => {
-        const inspectStats = computeOperatorJobStats(selectedOperatorForInspect, cncJobs);
+        const inspectStats = computeOperatorJobStats(selectedOperatorForInspect, activeAllCncJobs);
         return (
           <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in duration-150">
             <div className="bg-white w-full max-w-2xl rounded-2xl shadow-xl border border-stone-200 overflow-hidden flex flex-col max-h-[88vh]">
@@ -5561,25 +6125,44 @@ export default function CNCWorkshopTab({
                   )}
                 </div>
 
-                {/* Field 7: Amount / Billing (₹) - Restricted from CNC Operators */}
-                {!isOperator && (
-                  <div>
-                    <label className="text-xs font-semibold text-stone-700 block mb-1">
-                      <span className="md:hidden font-bold">7. </span>Amount / Billing (₹)
-                    </label>
-                    <div className="relative">
-                      <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 font-bold text-xs">₹</span>
-                      <input
-                        type="number"
-                        min="0"
-                        value={jobFormData.amount ?? ''}
-                        onChange={(e) => setJobFormData({ ...jobFormData, amount: Number(e.target.value) })}
-                        placeholder="0"
-                        className="w-full pl-8 pr-3.5 py-2.5 bg-white border border-stone-200 rounded-xl text-xs font-bold text-stone-900 focus:outline-none focus:ring-1 focus:ring-teal-700 focus:border-teal-700 shadow-2xs"
-                      />
+                {/* Field 7: Amount / Billing (₹) - Restricted from CNC Operators & Locked post-invoicing for Managers */}
+                {!isOperator && (() => {
+                  const amtPerm = editingJob
+                    ? canRoleModifyCNCAmount(currentUser.role, editingJob)
+                    : { allowed: true, requiresAudit: false };
+                  return (
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-xs font-semibold text-stone-700">
+                          <span className="md:hidden font-bold">7. </span>Amount / Billing (₹)
+                        </label>
+                        {!amtPerm.allowed && (
+                          <span className="text-[10px] font-bold text-amber-800 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 inline-flex items-center gap-1">
+                            <Lock size={10} />
+                            Invoiced Lock
+                          </span>
+                        )}
+                      </div>
+                      <div className="relative">
+                        <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 font-bold text-xs">₹</span>
+                        <input
+                          type="number"
+                          min="0"
+                          disabled={!amtPerm.allowed}
+                          title={!amtPerm.allowed ? amtPerm.reason : undefined}
+                          value={jobFormData.amount ?? ''}
+                          onChange={(e) => setJobFormData({ ...jobFormData, amount: Number(e.target.value) })}
+                          placeholder="0"
+                          className={`w-full pl-8 pr-3.5 py-2.5 border border-stone-200 rounded-xl text-xs font-bold focus:outline-none focus:ring-1 focus:ring-teal-700 focus:border-teal-700 shadow-2xs ${
+                            !amtPerm.allowed
+                              ? 'bg-stone-100 text-stone-500 cursor-not-allowed'
+                              : 'bg-white text-stone-900'
+                          }`}
+                        />
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {/* Field 8: Operator (Required dynamic dropdown, locked for Operator login) */}
                 <div>
@@ -5960,7 +6543,228 @@ export default function CNCWorkshopTab({
                   </span>
                 </div>
 
-                {/* Field 12: Job Description */}
+                {/* Field 12: Job Status & Admin Status Override Audit Reason */}
+                {!isOperator && (
+                  <div className="col-span-1 md:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-1">
+                    <div>
+                      <label className="text-xs font-semibold text-stone-700 block mb-1">
+                        Job Status
+                      </label>
+                      <select
+                        value={(jobFormData.status as CNCJobStatus) || 'In Progress'}
+                        disabled={Boolean(editingJob && !isAdmin && editingJob.status === 'Completed')}
+                        onChange={(e) =>
+                          setJobFormData({ ...jobFormData, status: e.target.value as CNCJobStatus })
+                        }
+                        className={`w-full px-3.5 py-2.5 border border-stone-200 rounded-xl text-xs font-bold focus:outline-none focus:ring-1 focus:ring-teal-700 shadow-2xs ${
+                          editingJob && !isAdmin && editingJob.status === 'Completed'
+                            ? 'bg-stone-100 text-stone-500 cursor-not-allowed'
+                            : 'bg-white text-stone-800'
+                        }`}
+                      >
+                        <option value="Queued">Queued</option>
+                        <option value="In Progress">In Progress</option>
+                        <option value="Completed">Completed</option>
+                        <option value="Rework">Rework</option>
+                      </select>
+                    </div>
+
+                    {editingJob &&
+                      isAdmin &&
+                      jobFormData.status &&
+                      jobFormData.status !== editingJob.status && (
+                        <div>
+                          <label className="text-xs font-semibold text-stone-700 block mb-1">
+                            Status Correction Reason <span className="text-rose-500">*</span>
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={statusOverrideReason}
+                            onChange={(e) => setStatusOverrideReason(e.target.value)}
+                            placeholder="Reason for manual status change (recorded in audit log)"
+                            className="w-full px-3.5 py-2.5 bg-amber-50/60 border border-amber-300 rounded-xl text-xs text-stone-900 focus:bg-white focus:outline-none focus:ring-1 focus:ring-teal-700 shadow-2xs"
+                          />
+                        </div>
+                      )}
+                  </div>
+                )}
+
+                {/* Field 13: Admin Billing & Payment Ledger (Strictly Admin / Super Admin) */}
+                {canRoleModifyBillingFields(currentUser.role) && (() => {
+                  const ledgerSummary = computeJobPaymentSummary(
+                    {
+                      ...(editingJob || {}),
+                      id: editingJob?.id || jobFormData.id || 'draft_job',
+                      amount: Number(jobFormData.amount) || 0,
+                      invoiced_amount: invoicedAmountInput.trim() !== ''
+                        ? Math.max(0, Number(invoicedAmountInput) || 0)
+                        : Number(jobFormData.amount) || 0,
+                      billing_status: billingStatus,
+                      payment_transactions: modalPaymentTransactions,
+                    } as CNCJob
+                  );
+                  return (
+                    <div className="col-span-1 md:col-span-2 bg-stone-50/80 p-3.5 rounded-2xl border border-stone-200 space-y-3">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <span className="text-xs font-bold text-slate-900">
+                          Billing & Payment Ledger (Admin)
+                        </span>
+                        <div className="flex items-center gap-3 text-[11px] font-bold">
+                          <span className="text-emerald-700">
+                            Paid: ₹{ledgerSummary.totalPaid.toLocaleString('en-IN')}
+                          </span>
+                          <span className="text-amber-800">
+                            Balance Due: ₹{ledgerSummary.balanceDue.toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                        <div>
+                          <label className="text-[10px] font-bold text-stone-600 block mb-1">Billing Status</label>
+                          <select
+                            value={billingStatus}
+                            onChange={(e) => setBillingStatus(e.target.value as CNCBillingStatus)}
+                            className="w-full px-2.5 py-2 bg-white border border-stone-200 rounded-xl text-xs font-semibold text-stone-800"
+                          >
+                            <option value="uninvoiced">Uninvoiced</option>
+                            <option value="invoiced">Invoiced</option>
+                            <option value="partially_paid">Partially Paid</option>
+                            <option value="paid">Paid</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-bold text-stone-600 block mb-1">Billing Date (IST)</label>
+                          <input
+                            type="date"
+                            value={billingDate}
+                            onChange={(e) => setBillingDate(e.target.value)}
+                            className="w-full px-2.5 py-2 bg-white border border-stone-200 rounded-xl text-xs font-medium text-stone-800"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-bold text-stone-600 block mb-1">Invoiced Amount (₹)</label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={invoicedAmountInput}
+                            onChange={(e) => setInvoicedAmountInput(e.target.value)}
+                            className="w-full px-2.5 py-2 bg-white border border-stone-200 rounded-xl text-xs font-bold text-stone-900"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-bold text-stone-600 block mb-1">Invoice Ref</label>
+                          <input
+                            type="text"
+                            value={invoiceRefInput}
+                            onChange={(e) => setInvoiceRefInput(e.target.value)}
+                            placeholder="INV-..."
+                            className="w-full px-2.5 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-800"
+                          />
+                        </div>
+                      </div>
+
+                      {modalPaymentTransactions.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] font-bold text-stone-500 uppercase tracking-wider">
+                            Payment Transactions
+                          </div>
+                          <div className="space-y-1">
+                            {modalPaymentTransactions.map((tx) => (
+                              <div
+                                key={tx.id}
+                                className={`px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                                  tx.is_voided
+                                    ? 'bg-stone-100 border-stone-200 text-stone-400 line-through'
+                                    : 'bg-white border-stone-200 text-stone-800'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-bold">₹{Number(tx.amount).toLocaleString('en-IN')}</span>
+                                  <span>• {formatDateDDMMYYYY(tx.payment_date)}</span>
+                                  <span>• {tx.payment_mode}</span>
+                                  {tx.reference_no && <span className="font-mono text-stone-500">#{tx.reference_no}</span>}
+                                </div>
+                                {!tx.is_voided ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleVoidPaymentTransactionInLedger(tx.id)}
+                                    className="px-2 py-0.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded text-[10px] font-bold cursor-pointer"
+                                  >
+                                    Void
+                                  </button>
+                                ) : (
+                                  <span className="text-[10px] font-bold">Voided</span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 items-end pt-1 border-t border-stone-200/80">
+                        <div>
+                          <label className="text-[10px] font-semibold text-stone-600 block mb-0.5">Payment (₹)</label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={newPaymentAmount}
+                            onChange={(e) => setNewPaymentAmount(e.target.value)}
+                            placeholder="0"
+                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-xs font-bold text-stone-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-semibold text-stone-600 block mb-0.5">Date</label>
+                          <input
+                            type="date"
+                            value={newPaymentDate}
+                            onChange={(e) => setNewPaymentDate(e.target.value)}
+                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-xs text-stone-800"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-semibold text-stone-600 block mb-0.5">Mode</label>
+                          <select
+                            value={newPaymentMode}
+                            onChange={(e) => setNewPaymentMode(e.target.value as CNCPaymentMode)}
+                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-xs text-stone-800"
+                          >
+                            <option value="Cash">Cash</option>
+                            <option value="UPI">UPI</option>
+                            <option value="Bank Transfer">Bank Transfer</option>
+                            <option value="Card">Card</option>
+                            <option value="Cheque">Cheque</option>
+                            <option value="Adjustment">Adjustment</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-semibold text-stone-600 block mb-0.5">Ref / Note</label>
+                          <input
+                            type="text"
+                            value={newPaymentRef}
+                            onChange={(e) => setNewPaymentRef(e.target.value)}
+                            placeholder="UPI / Cash ref"
+                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-xs text-stone-800"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleAddPaymentTransactionToLedger}
+                          className="px-3 py-1.5 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-lg text-xs font-bold cursor-pointer"
+                        >
+                          + Add Payment
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Field 14: Job Description */}
                 <div className="col-span-1 md:col-span-2">
                   <label className="text-xs font-semibold text-stone-700 block mb-1">
                     Job Description
@@ -6056,6 +6860,12 @@ export default function CNCWorkshopTab({
 
             {/* Modal Body / Form */}
             <form onSubmit={handleSubmitToolForm} className="p-4 sm:p-6 overflow-y-auto space-y-4">
+              {toolFormError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs font-semibold flex items-center gap-2">
+                  <AlertCircle size={15} className="shrink-0 text-rose-600" />
+                  <span>{toolFormError}</span>
+                </div>
+              )}
               {/* Responsive Form Grid: Desktop 2-column, Mobile single-column */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {/* 1. Tool Name */}
@@ -6264,7 +7074,7 @@ export default function CNCWorkshopTab({
       )}
 
       {/* Workshop Cost Structure Configuration Modal (Admin Only) */}
-      {canAccessDashboard && isCostModalOpen && (
+      {isAdmin && isCostModalOpen && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-stone-200 space-y-5 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-stone-100 pb-3">

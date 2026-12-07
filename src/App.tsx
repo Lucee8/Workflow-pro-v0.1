@@ -58,35 +58,45 @@ import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { auth } from './db/firebase';
 import { isAdminRole, isOperatorRole } from './components/cncHelpers';
 
-// Component imports
-import SimulationHUD from './components/SimulationHUD';
+// Startup shell & auth screen imports
 import LoginScreen from './components/LoginScreen';
 import Sidebar from './components/Sidebar';
-import DashboardTab from './components/DashboardTab';
-import OrdersTab from './components/OrdersTab';
-import OrderForm from './components/OrderForm';
-import OrderDetailsView from './components/OrderDetailsView';
-import CalendarTab from './components/CalendarTab';
-import { formatToDDMMYYYY, reconcileQuotationsAndCustomers, resolveQuotationCustomer, detectCategoryFromFurnitureItem } from './utils';
-import UsersTab from './components/UsersTab';
-import WorkerDashboard from './components/WorkerDashboard';
-import NotificationCenter from './components/NotificationCenter';
-import CustomersTab from './components/CustomersTab';
-import DetailOrderFormTab from './components/DetailOrderFormTab';
-import MaterialRequirementPlanning from './components/MaterialRequirementPlanning';
-import CRMTab from './components/CRMTab';
-import CNCWorkshopTab from './components/CNCWorkshopTab';
-import CloudSyncModal from './components/CloudSyncModal';
-import PaymentPortal from './components/PaymentPortal';
-import { Cloud, CloudUpload } from 'lucide-react';
-import CarpenterReportsTab from './components/CarpenterReportsTab';
-import WoodManagementTab from './components/WoodManagementTab';
-import CarpenterProfileDashboard from './components/CarpenterProfileDashboard';
 import { hasPermission, getDefaultTabForRole, getRoleDisplayName, canMoveModuleRecordToTrash } from './permissions';
 import { usePreventNumberInputScroll } from './hooks/usePreventNumberInputScroll';
 
+// Lazy-loaded feature tabs, detail views & modals for code-splitting
+const SimulationHUD = React.lazy(() => import('./components/SimulationHUD'));
+const DashboardTab = React.lazy(() => import('./components/DashboardTab'));
+const OrdersTab = React.lazy(() => import('./components/OrdersTab'));
+const OrderForm = React.lazy(() => import('./components/OrderForm'));
+const OrderDetailsView = React.lazy(() => import('./components/OrderDetailsView'));
+const CalendarTab = React.lazy(() => import('./components/CalendarTab'));
+const UsersTab = React.lazy(() => import('./components/UsersTab'));
+const WorkerDashboard = React.lazy(() => import('./components/WorkerDashboard'));
+const CustomersTab = React.lazy(() => import('./components/CustomersTab'));
+const DetailOrderFormTab = React.lazy(() => import('./components/DetailOrderFormTab'));
+const MaterialRequirementPlanning = React.lazy(() => import('./components/MaterialRequirementPlanning'));
+const CRMTab = React.lazy(() => import('./components/CRMTab'));
+const CNCWorkshopTab = React.lazy(() => import('./components/CNCWorkshopTab'));
+const CloudSyncModal = React.lazy(() => import('./components/CloudSyncModal'));
+const PaymentPortal = React.lazy(() => import('./components/PaymentPortal'));
+const CarpenterReportsTab = React.lazy(() => import('./components/CarpenterReportsTab'));
+const WoodManagementTab = React.lazy(() => import('./components/WoodManagementTab'));
+const CarpenterProfileDashboard = React.lazy(() => import('./components/CarpenterProfileDashboard'));
+
+import { formatToDDMMYYYY, reconcileQuotationsAndCustomers, resolveQuotationCustomer, detectCategoryFromFurnitureItem } from './utils';
+
 // Utility icons
 import { HardHat, SlidersHorizontal, Settings as SettingsIcon, ShieldCheck, RefreshCw, Check, Loader2, ShieldAlert } from 'lucide-react';
+
+const TabLoadingFallback: React.FC = () => (
+  <div className="flex items-center justify-center py-16">
+    <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl bg-white border border-stone-200 shadow-xs text-xs font-semibold text-stone-600">
+      <Loader2 size={15} className="animate-spin text-[#593622]" />
+      <span>Loading workspace module...</span>
+    </div>
+  </div>
+);
 
 export default function App() {
   // Prevent mouse wheel scrolling from modifying focused number inputs
@@ -807,7 +817,7 @@ export default function App() {
               if (typeof img === 'string') return { url: img, description: '' };
               if (img && typeof img === 'object' && img.url) return { url: img.url, description: img.description || '' };
               return null;
-            }).filter((img): img is { url: string; description: string } => img !== null)
+            }).filter(Boolean)
           : []
       })) : []
     };
@@ -1194,6 +1204,8 @@ export default function App() {
 
   // CNC Workshop Handlers (Jobs & Tooling Inventory)
   const handleSaveCNCJob = async (job: CNCJob): Promise<void> => {
+    await saveCNCJobToFirebase(job, currentUser);
+
     const currentDb = latestDbRef.current;
     const exists = (currentDb.cncJobs || []).some((j) => j.id === job.id);
     const updatedJobs = exists
@@ -1215,19 +1227,20 @@ export default function App() {
       auditLogs: [auditLog, ...(currentDb.auditLogs || [])],
     });
 
-    await saveCNCJobToFirebase(job, currentUser);
     saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
   };
 
-  const handleDeleteCNCJob = async (jobId: string) => {
+  const handleDeleteCNCJob = async (jobId: string): Promise<void> => {
     if (!canMoveModuleRecordToTrash(currentUser, 'cnc_workshop', 'cnc_job') || (currentUser && isOperatorRole(currentUser.role))) {
       console.warn('Permission Denied: Not authorized to delete CNC job records.');
       logAccessDeniedTelemetry('cnc_job', jobId, `Permission denied deleting CNC job ${jobId}`, 'cnc_workshop');
-      alert('Permission Denied: You are not authorized to delete CNC job records.');
-      return;
+      throw new Error('Permission Denied: You are not authorized to delete CNC job records.');
     }
-    const targetJob = (db.cncJobs || []).find((j) => j.id === jobId);
 
+    await deleteCNCJobFromFirebase(jobId, currentUser);
+
+    const currentDb = latestDbRef.current;
+    const targetJob = (currentDb.cncJobs || []).find((j) => j.id === jobId);
     const auditLog: AuditLog = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
       event_type: 'STATUS_CHANGED',
@@ -1237,26 +1250,23 @@ export default function App() {
       timestamp: new Date().toISOString(),
     };
 
-    try {
-      await deleteCNCJobFromFirebase(jobId, currentUser);
-      const updatedJobs = (db.cncJobs || []).filter((j) => j.id !== jobId);
-      updateDbState({
-        ...db,
-        cncJobs: updatedJobs,
-        auditLogs: [auditLog, ...(db.auditLogs || [])],
-      });
-      saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
-    } catch (err: any) {
-      console.error("Failed to move CNC job to Recently Deleted:", err);
-      alert(`Error deleting CNC job: ${err?.message || 'Permission or network failure.'}`);
-    }
+    const updatedJobs = (currentDb.cncJobs || []).filter((j) => j.id !== jobId);
+    updateDbState({
+      ...currentDb,
+      cncJobs: updatedJobs,
+      auditLogs: [auditLog, ...(currentDb.auditLogs || [])],
+    });
+    saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
   };
 
-  const handleSaveCNCTool = (tool: CNCTool) => {
-    const exists = (db.cncTools || []).some((t) => t.id === tool.id);
+  const handleSaveCNCTool = async (tool: CNCTool): Promise<void> => {
+    await saveCNCToolToFirebase(tool, currentUser);
+
+    const currentDb = latestDbRef.current;
+    const exists = (currentDb.cncTools || []).some((t) => t.id === tool.id);
     const updatedTools = exists
-      ? (db.cncTools || []).map((t) => (t.id === tool.id ? tool : t))
-      : [tool, ...(db.cncTools || [])];
+      ? (currentDb.cncTools || []).map((t) => (t.id === tool.id ? tool : t))
+      : [tool, ...(currentDb.cncTools || [])];
 
     const auditLog: AuditLog = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
@@ -1268,23 +1278,24 @@ export default function App() {
     };
 
     updateDbState({
-      ...db,
+      ...currentDb,
       cncTools: updatedTools,
-      auditLogs: [auditLog, ...(db.auditLogs || [])],
+      auditLogs: [auditLog, ...(currentDb.auditLogs || [])],
     });
 
-    saveCNCToolToFirebase(tool, currentUser).catch((err) => console.error("Failed to save CNC tool to Firebase:", err));
     saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
   };
 
-  const handleDeleteCNCTool = async (toolId: string) => {
+  const handleDeleteCNCTool = async (toolId: string): Promise<void> => {
     if (!canMoveModuleRecordToTrash(currentUser, 'cnc_workshop', 'cnc_tool')) {
       logAccessDeniedTelemetry('cnc_tool', toolId, `Permission denied deleting CNC tool ${toolId}`, 'cnc_workshop');
-      alert('Permission Denied: You are not authorized to delete CNC tool records.');
-      return;
+      throw new Error('Permission Denied: You are not authorized to delete CNC tool records.');
     }
-    const targetTool = (db.cncTools || []).find((t) => t.id === toolId);
 
+    await deleteCNCToolFromFirebase(toolId, currentUser);
+
+    const currentDb = latestDbRef.current;
+    const targetTool = (currentDb.cncTools || []).find((t) => t.id === toolId);
     const auditLog: AuditLog = {
       id: 'audit_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now(),
       event_type: 'STATUS_CHANGED',
@@ -1294,19 +1305,13 @@ export default function App() {
       timestamp: new Date().toISOString(),
     };
 
-    try {
-      await deleteCNCToolFromFirebase(toolId, currentUser);
-      const updatedTools = (db.cncTools || []).filter((t) => t.id !== toolId);
-      updateDbState({
-        ...db,
-        cncTools: updatedTools,
-        auditLogs: [auditLog, ...(db.auditLogs || [])],
-      });
-      saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
-    } catch (err: any) {
-      console.error("Failed to move CNC tool to Recently Deleted:", err);
-      alert(`Error deleting CNC tool: ${err?.message || 'Permission or network failure.'}`);
-    }
+    const updatedTools = (currentDb.cncTools || []).filter((t) => t.id !== toolId);
+    updateDbState({
+      ...currentDb,
+      cncTools: updatedTools,
+      auditLogs: [auditLog, ...(currentDb.auditLogs || [])],
+    });
+    saveAuditLogToFirebase(auditLog).catch((err) => console.error("Failed to save audit log to Firebase:", err));
   };
 
   // Nav to specific order details tab
@@ -1321,12 +1326,14 @@ export default function App() {
   // If opened directly from downloaded PDF invoice or external payment link, render Customer Payment Portal
   if (isPaymentPortal) {
     return (
-      <PaymentPortal
-        onExit={() => {
-          setIsPaymentPortal(false);
-          window.history.replaceState({}, '', '/');
-        }}
-      />
+      <React.Suspense fallback={<TabLoadingFallback />}>
+        <PaymentPortal
+          onExit={() => {
+            setIsPaymentPortal(false);
+            window.history.replaceState({}, '', '/');
+          }}
+        />
+      </React.Suspense>
     );
   }
 
@@ -1335,12 +1342,14 @@ export default function App() {
     return (
       <div className="min-h-screen bg-stone-100/50 relative">
         {SHOW_DEBUG_HUD && (
-          <SimulationHUD
-            users={db.users}
-            currentUser={null}
-            onUserChange={handleHUDUserSwitch}
-            onReset={handleResetDB}
-          />
+          <React.Suspense fallback={null}>
+            <SimulationHUD
+              users={db.users}
+              currentUser={null}
+              onUserChange={handleHUDUserSwitch}
+              onReset={handleResetDB}
+            />
+          </React.Suspense>
         )}
         <div className="mx-auto transition-all" style={{ maxWidth: simWidth }}>
           <LoginScreen onLoginSuccess={handleLoginSuccess} users={db.users} />
@@ -1440,12 +1449,14 @@ export default function App() {
       
       {/* Simulation HUD (Sandbox Controls) */}
       {SHOW_DEBUG_HUD && (
-        <SimulationHUD
-          users={db.users}
-          currentUser={currentUser}
-          onUserChange={handleHUDUserSwitch}
-          onReset={handleResetDB}
-        />
+        <React.Suspense fallback={null}>
+          <SimulationHUD
+            users={db.users}
+            currentUser={currentUser}
+            onUserChange={handleHUDUserSwitch}
+            onReset={handleResetDB}
+          />
+        </React.Suspense>
       )}
 
       {/* Main Sandbox limits wrapper */}
@@ -1465,6 +1476,7 @@ export default function App() {
 
         {/* Dynamic Inner Application Page Canvas */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto pb-6 sm:pb-8">
+          <React.Suspense fallback={<TabLoadingFallback />}>
 
           {/* TAB: DASHBOARD VIEW (Admin Only) */}
           {currentTab === 'dashboard' && hasPermission(currentUser.role, 'dashboard') && (
@@ -1905,14 +1917,20 @@ export default function App() {
             </motion.div>
           )}
 
+          </React.Suspense>
+
           {/* CLOUD SYNC & BACKUP MODAL */}
-          <CloudSyncModal
-            isOpen={isCloudSyncOpen}
-            onClose={() => setIsCloudSyncOpen(false)}
-            db={db}
-            onDbUpdate={updateDbState}
-            firebaseConnected={firebaseConnected}
-          />
+          {isCloudSyncOpen && (
+            <React.Suspense fallback={null}>
+              <CloudSyncModal
+                isOpen={isCloudSyncOpen}
+                onClose={() => setIsCloudSyncOpen(false)}
+                db={db}
+                onDbUpdate={updateDbState}
+                firebaseConnected={firebaseConnected}
+              />
+            </React.Suspense>
+          )}
 
         </main>
       </div>

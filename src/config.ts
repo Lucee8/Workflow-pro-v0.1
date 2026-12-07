@@ -179,11 +179,10 @@ export function launchGooglePay(options: {
     } catch (e) {}
   }
 
-
   return {
     isMobile,
     targetUrl: isAndroid ? links.googlePayAndroid : isIOS ? links.googlePayIos : links.upiUri,
-  }
+  };
 }
 
 /**
