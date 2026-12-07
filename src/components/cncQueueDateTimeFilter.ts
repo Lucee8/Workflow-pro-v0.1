@@ -5,15 +5,12 @@
 
 import {
   CNCJob,
-  CNCPaymentTransaction,
   CNCReportingDateDimension,
   Order,
 } from '../types';
 import {
   CNCDateFilterBounds,
   CNCDashboardDatePreset,
-  getActivePaymentsForJob,
-  getJobBillingDateIST,
   getJobCompletionDateIST,
   getJobOperationalDateIST,
   isValidYMD,
@@ -58,7 +55,6 @@ export interface CNCQueueDateTimeFilterState {
   startTime: string; // HH:MM (24h) or ''
   endTime: string; // HH:MM (24h) or ''
   dateDimension?: CNCReportingDateDimension; // defaults to 'job_date'
-  paymentTransactions?: ReadonlyArray<CNCPaymentTransaction>;
 }
 
 export interface QueueFilterableItem {
@@ -382,8 +378,7 @@ export function matchesQueueItemDateBoundsByDimension(
   item: QueueFilterableItem,
   startYMD: string | null,
   endYMD: string | null,
-  dimension: CNCReportingDateDimension = 'job_date',
-  paymentTransactions?: ReadonlyArray<CNCPaymentTransaction>
+  dimension: CNCReportingDateDimension = 'job_date'
 ): boolean {
   if (item.rawJob?.is_deleted || item.rawJob?.deleted_at) {
     return false;
@@ -393,34 +388,15 @@ export function matchesQueueItemDateBoundsByDimension(
     if (dimension === 'completion_date') {
       return Boolean(item.rawJob && item.rawJob.status === 'Completed');
     }
-    if (dimension === 'billing_date') {
-      return Boolean(item.rawJob && getJobBillingDateIST(item.rawJob) !== null);
-    }
-    if (dimension === 'payment_date') {
-      return Boolean(
-        item.rawJob && getActivePaymentsForJob(item.rawJob, paymentTransactions).length > 0
-      );
-    }
     return true;
-  }
-
-  if (dimension === 'payment_date') {
-    if (!item.rawJob) return false;
-    const txs = getActivePaymentsForJob(item.rawJob, paymentTransactions);
-    return txs.some((tx) =>
-      isYMDInside(toISTDateYMD(tx.payment_date), startYMD, endYMD)
-    );
   }
 
   let targetYMD: string | null = null;
   if (item.rawJob) {
-    if (dimension === 'completion_date') {
-      targetYMD = getJobCompletionDateIST(item.rawJob);
-    } else if (dimension === 'billing_date') {
-      targetYMD = getJobBillingDateIST(item.rawJob);
-    } else {
-      targetYMD = getJobOperationalDateIST(item.rawJob);
-    }
+    targetYMD =
+      dimension === 'completion_date'
+        ? getJobCompletionDateIST(item.rawJob)
+        : getJobOperationalDateIST(item.rawJob);
   } else {
     if (dimension !== 'job_date') {
       return false;
@@ -441,7 +417,6 @@ export function filterCNCJobsByReportingDimension(params: {
   endYMD: string | null;
   isValid?: boolean;
   dateDimension: CNCReportingDateDimension;
-  paymentTransactions?: ReadonlyArray<CNCPaymentTransaction>;
 }): CNCJob[] {
   const {
     jobs,
@@ -449,7 +424,6 @@ export function filterCNCJobsByReportingDimension(params: {
     endYMD,
     isValid = true,
     dateDimension,
-    paymentTransactions,
   } = params;
   if (!isValid) return [];
   return (jobs || []).filter((job) =>
@@ -457,8 +431,7 @@ export function filterCNCJobsByReportingDimension(params: {
       { job_date: job.job_date, rawJob: job },
       startYMD,
       endYMD,
-      dateDimension,
-      paymentTransactions
+      dateDimension
     )
   );
 }
@@ -492,8 +465,7 @@ export function matchesQueueDateAndTimeFilter(
       item,
       startYMD,
       endYMD,
-      dimension,
-      filter.paymentTransactions
+      dimension
     )
   ) {
     return false;

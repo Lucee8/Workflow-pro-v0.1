@@ -652,8 +652,10 @@ export interface CNCMachineTimeSession {
   is_overnight: boolean;
 }
 
+/** @deprecated Legacy historical CNC billing status (read-only compatibility). */
 export type CNCBillingStatus = 'uninvoiced' | 'invoiced' | 'partially_paid' | 'paid';
 
+/** @deprecated Legacy historical CNC payment mode (read-only compatibility). */
 export type CNCPaymentMode =
   | 'Cash'
   | 'UPI'
@@ -662,6 +664,7 @@ export type CNCPaymentMode =
   | 'Cheque'
   | 'Adjustment';
 
+/** @deprecated Legacy historical CNC payment transaction (read-only compatibility). */
 export interface CNCPaymentTransaction {
   id: string;
   cnc_job_id: string;
@@ -710,9 +713,7 @@ export interface CNCOperationalTargetSummary {
 
 export type CNCReportingDateDimension =
   | 'job_date'
-  | 'completion_date'
-  | 'billing_date'
-  | 'payment_date';
+  | 'completion_date';
 
 export interface CNCStatusCorrectionAuditPayload {
   jobId: string;
@@ -742,14 +743,22 @@ export interface CNCJob {
   job_number: string; // Sequential CNC job ID (e.g. CNC-2026-001)
   job_date: string; // YYYY-MM-DD (Asia/Kolkata operational/work date)
   completion_date?: string; // YYYY-MM-DD (Asia/Kolkata physical completion date)
-  billing_status?: CNCBillingStatus; // Explicit invoicing & settlement state
-  billing_date?: string; // YYYY-MM-DD (Asia/Kolkata revenue recognition/invoice date)
-  invoiced_amount?: number; // Billed amount in ₹ once invoiced (defaults to amount when invoiced)
-  invoice_ref?: string; // Optional invoice / bill number reference
-  invoiced_at?: string; // ISO timestamp when invoiced
-  invoiced_by?: string; // Actor who marked the job invoiced
-  paid_amount?: number; // Cached sum cache only; aggregate from CNCPaymentTransaction records
-  payment_transactions?: CNCPaymentTransaction[]; // Individual payment transactions when joined/embedded
+  /** @deprecated Legacy historical invoicing fields preserved read-only for backward compatibility. */
+  billing_status?: CNCBillingStatus;
+  /** @deprecated Legacy historical billing date. */
+  billing_date?: string;
+  /** @deprecated Legacy historical invoiced amount. */
+  invoiced_amount?: number;
+  /** @deprecated Legacy historical invoice reference. */
+  invoice_ref?: string;
+  /** @deprecated Legacy historical invoiced timestamp. */
+  invoiced_at?: string;
+  /** @deprecated Legacy historical invoiced actor. */
+  invoiced_by?: string;
+  /** @deprecated Legacy historical paid amount cache. */
+  paid_amount?: number;
+  /** @deprecated Legacy historical payment transactions. */
+  payment_transactions?: CNCPaymentTransaction[];
   product_name: string; // Component or product (e.g. Mandir Jali Panel, Bed Headboard)
   material: string; // Timber/Sheet (e.g. Teak Wood, Akashi, Shivan, or custom material)
   dimensions: string; // e.g. 48" x 24" x 1.5"
@@ -771,7 +780,7 @@ export interface CNCJob {
   machine_running_time?: string; // Calculated total HH:MM duration across all sessions
   is_overnight?: boolean; // True when any session Stop Time is on the following day (past midnight)
   time_sessions?: CNCMachineTimeSession[]; // Structured multi-session machine running time records
-  amount: number; // Initial/estimated job value or rate in ₹ (Manager-editable while uninvoiced)
+  amount: number; // Confirmed order/job work value in ₹
   status: CNCJobStatus;
   notes?: string;
   // Manual status correction & migration review metadata

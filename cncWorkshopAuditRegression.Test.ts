@@ -7,7 +7,6 @@
   import assert from 'node:assert/strict';
   import {
     CNCJob,
-    CNCPaymentTransaction,
     CNCTool,
     Order,
     User,
@@ -26,14 +25,15 @@
   } from './src/components/cncHelpers';
   import {
     buildCNCStatusCorrectionAuditBundle,
-    canRoleModifyBillingFields,
     canRoleModifyCNCAmount,
     canRoleModifyCostConfig,
     computeCNCDashboardMetrics,
-    computeJobPaymentSummary,
+    computeCNCQueueSummary,
+    computeCNCReportSummary,
     deduplicateCNCJobs,
     getCNCDateFilterBounds,
     getJobCompletionDateIST,
+    resolveConfirmedOrderCNCAmount,
     sanitizeCostConfigToOperationalTarget,
     toISTDateYMD,
     validateCNCStatusTransition,
@@ -141,18 +141,6 @@
     };
   }
 
-  function makePayment(overrides: Partial<CNCPaymentTransaction> = {}): CNCPaymentTransaction {
-    return {
-      id: overrides.id || 'tx_audit_1',
-      cnc_job_id: overrides.cnc_job_id || 'audit_job_1',
-      amount: overrides.amount ?? 1000,
-      payment_date: overrides.payment_date || '2026-12-06',
-      payment_mode: overrides.payment_mode || 'UPI',
-      recorded_by: overrides.recorded_by || 'admin_1',
-      recorded_at: overrides.recorded_at || '2026-12-06T12:00:00+05:30',
-      ...overrides,
-    };
-  }
 
   function makeUser(overrides: Partial<User> = {}): User {
     return {
@@ -271,16 +259,13 @@
       assert.equal(todayMetrics.toolsNeedingAttentionCount, 2);
     });
 
-    it('guarantees exact KPI-to-Queue drilldown parity across currentmonth (MTD) and completed/invoiced views', () => {
+    it('guarantees exact KPI-to-Queue drilldown parity across currentmonth (MTD) and completed views', () => {
       const jobs: CNCJob[] = [
         makeJob({
           id: 'mtd_done_today',
           job_date: '2026-12-04',
           completion_date: '2026-12-06',
-          billing_status: 'invoiced',
-          billing_date: '2026-12-06',
           amount: 2000,
-          invoiced_amount: 2000,
           status: 'Completed',
         }),
         // Future-dated within Dec (must NOT leak into Current Month MTD ending Dec 6)
@@ -288,10 +273,7 @@
           id: 'future_dec',
           job_date: '2026-12-10',
           completion_date: '2026-12-10',
-          billing_status: 'invoiced',
-          billing_date: '2026-12-10',
           amount: 9999,
-          invoiced_amount: 9999,
           status: 'Completed',
         }),
       ];
@@ -439,36 +421,16 @@
     });
   });
 
-  describe('Phase 5 Audit Regression: 4. Financial Integrity, Duplicate Payment Prevention & Permissions', () => {
-    it('prevents double-counting duplicate payment transaction IDs across embedded and standalone lists', () => {
-      const tx = makePayment({ id: 'tx_dup_1', cnc_job_id: 'inv_1', amount: 3000, payment_date: '2026-12-06' });
-      const job = makeJob({
-        id: 'inv_1',
-        job_date: '2026-12-05',
-        completion_date: '2026-12-05',
-        billing_status: 'partially_paid',
-        billing_date: '2026-12-05',
-        amount: 5000,
-        invoiced_amount: 5000,
-        payment_transactions: [tx],
-      });
+  describe('Phase 5 Audit Regression: 4. Financial Integrity, Confirmed Order Carryover & Permissions', () => {
+    it('carries confirmed customer order amounts into CNC jobs without overwriting with zero', () => {
+      const explicitCncOrder = makeOrder({ id: 'ord_cnc_amt', cnc_amount: 4500, total_amount: 12000 });
+      const totalOnlyOrder = makeOrder({ id: 'ord_total_only', cnc_amount: undefined, total_amount: 8200 });
+      const zeroCncOrder = makeOrder({ id: 'ord_zero_cnc', cnc_amount: 0, total_amount: 6400 });
 
-      const summary = computeJobPaymentSummary(job, [tx]);
-      assert.equal(summary.totalPaid, 3000);
-      assert.equal(summary.balanceDue, 2000);
-      assert.equal(summary.derivedBillingStatus, 'partially_paid');
-
-      const metrics = computeCNCDashboardMetrics({
-        cncJobs: [job],
-        pendingQueueOrders: [],
-        cncTools: [],
-        preset: 'today',
-        costConfig: DEFAULT_COST_CONFIG,
-        paymentTransactions: [tx],
-        now: new Date('2026-12-06T10:00:00+05:30'),
-      });
-      assert.equal(metrics.receivedPayments, 3000);
-      assert.equal(metrics.paymentTransactionsCount, 1);
+      assert.equal(resolveConfirmedOrderCNCAmount(explicitCncOrder), 4500);
+      assert.equal(resolveConfirmedOrderCNCAmount(totalOnlyOrder), 8200);
+      assert.equal(resolveConfirmedOrderCNCAmount(zeroCncOrder), 6400);
+      assert.equal(resolveConfirmedOrderCNCAmount(undefined, 1500), 1500);
     });
 
     it('enforces RBAC, owner elevation, Trash scope, Activity Timeline & atomic audit rules', () => {
@@ -491,19 +453,19 @@
       assert.equal(canMoveModuleRecordToTrash(opsMgr, 'cnc_workshop', 'cnc_program_file'), false);
       assert.equal(canMoveModuleRecordToTrash(opsMgr, 'cnc_workshop', 'cnc_job'), false);
 
-      // CNC Manager can soft-delete CNC job/tool/file but cannot edit billing, cost config, or invoiced amount
+      // CNC Manager can soft-delete CNC job/tool/file and adjust job amount, but cannot edit cost config
       assert.equal(canMoveModuleRecordToTrash(cncMgr, 'cnc_workshop', 'cnc_job'), true);
       assert.equal(canMoveModuleRecordToTrash(cncMgr, 'cnc_workshop', 'cnc_tool'), true);
-      assert.equal(canRoleModifyBillingFields(cncMgr.role), false);
       assert.equal(canRoleModifyCostConfig(cncMgr.role), false);
       assert.equal(
-        canRoleModifyCNCAmount(cncMgr.role, makeJob({ billing_status: 'invoiced' })).allowed,
-        false
+        canRoleModifyCNCAmount(cncMgr.role, makeJob({ status: 'Completed' })).allowed,
+        true
       );
 
-      // Operator can only archive program files on trash policy, never jobs/tools, never cost/billing
+      // Operator can only archive program files on trash policy, never jobs/tools, never cost/amounts
       assert.equal(canMoveModuleRecordToTrash(operator, 'cnc_workshop', 'cnc_program_file'), true);
       assert.equal(canMoveModuleRecordToTrash(operator, 'cnc_workshop', 'cnc_job'), false);
+      assert.equal(canRoleModifyCNCAmount(operator.role).allowed, false);
       assert.equal(isUserAuthorized(operator, 'cost_config'), false);
 
       // Manager operational target hides salary breakdown
@@ -555,9 +517,6 @@
         completion_date: '2026-12-06',
         completed_at: '2026-12-06T11:30:00+05:30',
         updated_at: '2026-12-06T12:00:00+05:30',
-        billing_status: 'paid',
-        billing_date: '2026-12-06',
-        invoiced_amount: 4200,
         amount: 4200,
         status: 'Completed',
       });
@@ -574,15 +533,6 @@
         amount: 1800,
         status: 'Completed',
       });
-
-      const payments: CNCPaymentTransaction[] = [
-        makePayment({
-          id: 'pay_dec6_1',
-          cnc_job_id: dec5JobCompletedDec6.id,
-          amount: 4200,
-          payment_date: '2026-12-06',
-        }),
-      ];
 
       const jobs = [dec5JobCompletedDec6, legacyFallbackDec5Job];
 
@@ -602,14 +552,11 @@
         cncTools: [],
         preset: 'yesterday',
         costConfig: DEFAULT_COST_CONFIG,
-        paymentTransactions: payments,
         now: DEC_6_NOW,
       });
       assert.equal(dec5Metrics.completedJobsCount, 2);
       assert.equal(dec5Metrics.completedJobValue, 6000);
-      // Invoicing/payment on Dec 6 remain attributed to Dec 6 (billing/payment rules unaffected)
-      assert.equal(dec5Metrics.invoicedRevenue, 0);
-      assert.equal(dec5Metrics.receivedPayments, 0);
+      assert.equal(dec5Metrics.revenueEarned, 6000);
 
       const dec5Drilldown = resolveQueueFilterFromDashboardDrilldown({
         preset: 'yesterday',
@@ -642,14 +589,11 @@
         cncTools: [],
         preset: 'today',
         costConfig: DEFAULT_COST_CONFIG,
-        paymentTransactions: payments,
         now: DEC_6_NOW,
       });
       assert.equal(dec6Metrics.completedJobsCount, 0);
       assert.equal(dec6Metrics.completedJobValue, 0);
-      // Invoiced revenue & cash received on Dec 6 still count on Dec 6
-      assert.equal(dec6Metrics.invoicedRevenue, 4200);
-      assert.equal(dec6Metrics.receivedPayments, 4200);
+      assert.equal(dec6Metrics.revenueEarned, 0);
 
       const dec6Drilldown = resolveQueueFilterFromDashboardDrilldown({
         preset: 'today',
@@ -679,7 +623,6 @@
         cncTools: [],
         preset: '7days',
         costConfig: DEFAULT_COST_CONFIG,
-        paymentTransactions: payments,
         now: DEC_6_NOW,
       });
       const spanMonth = computeCNCDashboardMetrics({
@@ -688,7 +631,6 @@
         cncTools: [],
         preset: 'currentmonth',
         costConfig: DEFAULT_COST_CONFIG,
-        paymentTransactions: payments,
         now: DEC_6_NOW,
       });
       const spanCustom = computeCNCDashboardMetrics({
@@ -699,7 +641,6 @@
         customStart: '2026-12-05',
         customEnd: '2026-12-06',
         costConfig: DEFAULT_COST_CONFIG,
-        paymentTransactions: payments,
         now: DEC_6_NOW,
       });
 
@@ -709,8 +650,7 @@
       assert.equal(spanMonth.completedJobValue, 6000);
       assert.equal(spanCustom.completedJobsCount, 2);
       assert.equal(spanCustom.completedJobValue, 6000);
-      assert.equal(spanCustom.invoicedRevenue, 4200);
-      assert.equal(spanCustom.receivedPayments, 4200);
+      assert.equal(spanCustom.revenueEarned, 6000);
     });
   });
 
@@ -1492,6 +1432,340 @@
       }
     });
   });
+
+  // ============================================================================
+  // SUITE 8: CNC Completed Work Value & Production Reporting Consistency
+  // ============================================================================
+
+  describe('Suite 8: CNC Completed Work Value, Order Carryover & Reporting Consistency', () => {
+    const COST_55K = {
+      loanEmi: 30000,
+      worker1Salary: 0,
+      worker2Salary: 15000,
+      toolsConsumables: 5000,
+      electricityMisc: 5000,
+      workingDays: 26,
+    };
+    const DEC6_NOW = new Date('2026-12-06T12:00:00+05:30');
+    const DEC31_NOW = new Date('2026-12-31T18:00:00+05:30');
+
+    it('1. Confirmed customer order carries confirmed amount into CNC job (cnc_amount or total_amount fallback)', () => {
+      const orderWithCnc = makeOrder({ id: 'ord_1', cnc_amount: 1850, total_amount: 9500 });
+      const orderWithTotalOnly = makeOrder({ id: 'ord_2', cnc_amount: undefined, total_amount: 4200 });
+      const orderZeroCnc = makeOrder({ id: 'ord_3', cnc_amount: 0, total_amount: 3100 });
+
+      assert.equal(resolveConfirmedOrderCNCAmount(orderWithCnc), 1850);
+      assert.equal(resolveConfirmedOrderCNCAmount(orderWithTotalOnly), 4200);
+      assert.equal(resolveConfirmedOrderCNCAmount(orderZeroCnc), 3100);
+      assert.equal(resolveConfirmedOrderCNCAmount(undefined, 900), 900);
+    });
+
+    it('2 & 4. Five completed jobs on Dec 6 contribute ₹3,550 Completed Work Value regardless of invoice fields & yield surplus + 8.6h / 6.5h', () => {
+      const fiveCompletedJobs: CNCJob[] = [
+        makeJob({
+          id: 'j_dec6_1',
+          job_number: 'CNC-101',
+          job_date: '2026-12-06',
+          machine_name: 'Small',
+          start_time: '09:00',
+          stop_time: '13:18', // 258m = 4.3h
+          run_time_minutes: 258,
+          amount: 800,
+          status: 'Completed',
+        }),
+        makeJob({
+          id: 'j_dec6_2',
+          job_number: 'CNC-102',
+          job_date: '2026-12-06',
+          machine_name: 'Small',
+          start_time: '13:30',
+          stop_time: '17:48', // 258m = 4.3h -> total Small 516m = 8.6h
+          run_time_minutes: 258,
+          amount: 750,
+          status: 'Completed',
+          billing_status: 'uninvoiced', // Legacy field must NEVER block completed work value
+        }),
+        makeJob({
+          id: 'j_dec6_3',
+          job_number: 'CNC-103',
+          job_date: '2026-12-06',
+          machine_name: 'Big',
+          start_time: '09:00',
+          stop_time: '12:00', // 180m = 3.0h
+          run_time_minutes: 180,
+          amount: 700,
+          status: 'Completed',
+          billing_status: 'invoiced',
+          invoiced_amount: 0, // Must use confirmed job.amount (700)
+        }),
+        makeJob({
+          id: 'j_dec6_4',
+          job_number: 'CNC-104',
+          job_date: '2026-12-06',
+          machine_name: 'Big',
+          start_time: '12:30',
+          stop_time: '14:30', // 120m = 2.0h
+          run_time_minutes: 120,
+          amount: 650,
+          status: 'Completed',
+          completion_date: undefined,
+          completed_at: undefined, // Missing completion timestamps must still count on Dec 6
+        }),
+        makeJob({
+          id: 'j_dec6_5',
+          job_number: 'CNC-105',
+          job_date: '2026-12-06',
+          machine_name: 'Big',
+          start_time: '15:00',
+          stop_time: '16:30', // 90m = 1.5h -> total Big 390m = 6.5h
+          run_time_minutes: 90,
+          amount: 650,
+          status: 'Completed',
+          billing_status: 'paid',
+        }),
+      ];
+
+      const dash = computeCNCDashboardMetrics({
+        cncJobs: fiveCompletedJobs,
+        pendingQueueOrders: [],
+        cncTools: [],
+        preset: 'today',
+        costConfig: COST_55K,
+        now: DEC6_NOW,
+      });
+
+      assert.equal(dash.completedJobsCount, 5);
+      assert.equal(dash.completedJobValue, 3550);
+      assert.equal(dash.revenueEarned, 3550);
+      assert.equal(Math.round(dash.periodBreakEvenTarget), 2115);
+      assert.ok(Math.abs(dash.netSurplus - (3550 - 55000 / 26)) < 0.01);
+      assert.equal(dash.isSurplus, true);
+      assert.ok(Math.abs(dash.targetAchievementPct - (3550 / (55000 / 26)) * 100) < 0.01);
+      assert.equal(dash.smallMachineHours, '8.6');
+      assert.equal(dash.bigMachineHours, '6.5');
+    });
+
+    it('3. Pending, Queued, In Progress, and Rework jobs do not contribute to Completed Work Value', () => {
+      const mixedStatusJobs: CNCJob[] = [
+        makeJob({ id: 'st_comp', job_date: '2026-12-06', amount: 1250, status: 'Completed' }),
+        makeJob({ id: 'st_pend', job_date: '2026-12-06', amount: 4000, status: 'Pending' }),
+        makeJob({ id: 'st_queue', job_date: '2026-12-06', amount: 3000, status: 'Queued' }),
+        makeJob({ id: 'st_prog', job_date: '2026-12-06', amount: 2500, status: 'In Progress' }),
+        makeJob({ id: 'st_rework', job_date: '2026-12-06', amount: 1800, status: 'Rework' }),
+      ];
+
+      const dash = computeCNCDashboardMetrics({
+        cncJobs: mixedStatusJobs,
+        pendingQueueOrders: [],
+        cncTools: [],
+        preset: 'today',
+        costConfig: COST_55K,
+        now: DEC6_NOW,
+      });
+
+      assert.equal(dash.completedJobsCount, 1);
+      assert.equal(dash.completedJobValue, 1250);
+      assert.equal(dash.revenueEarned, 1250);
+      assert.equal(dash.activeQueueCount, 2); // Queued + In Progress active machine queue jobs
+    });
+
+    it('5. Enforces full Dashboard vs Job Queue vs Monthly Report parity in IST across single day and month boundaries', () => {
+      const fixtureJobs: CNCJob[] = [
+        makeJob({
+          id: 'con_1',
+          job_date: '2026-12-05T19:00:00Z', // 2026-12-06 00:30 IST
+          machine_name: 'Small',
+          start_time: '08:00',
+          stop_time: '12:00', // 240m = 4.0h
+          amount: 1400,
+          status: 'Completed',
+        }),
+        makeJob({
+          id: 'con_2',
+          job_date: '2026-12-06',
+          completion_date: '2026-12-07',
+          machine_name: 'Big',
+          start_time: '09:30',
+          stop_time: '12:00', // 150m = 2.5h
+          amount: 1600,
+          status: 'Completed',
+        }),
+        makeJob({
+          id: 'con_3',
+          job_date: '2026-12-06',
+          machine_name: 'Small',
+          start_time: '13:00',
+          stop_time: '15:30', // 150m = 2.5h -> Small total Dec 6 = 6.5h
+          amount: 900,
+          status: 'Completed',
+        }),
+        // Nov 30 overnight job finishing Dec 1 02:00 IST (120m = 2.0h in Dec; work value attributed to Nov 30)
+        makeJob({
+          id: 'nov_overnight',
+          job_date: '2026-11-30',
+          machine_name: 'Big',
+          start_time: '23:00',
+          stop_time: '02:00',
+          is_overnight: true, // 60m Nov 30 + 120m Dec 1
+          amount: 2400,
+          status: 'Completed',
+        }),
+      ];
+
+      // A. Single-day (Dec 6) parity: Dashboard === Monthly Report (Dec 6) === Queue Summary
+      const dayDash = computeCNCDashboardMetrics({
+        cncJobs: fixtureJobs,
+        pendingQueueOrders: [],
+        cncTools: [],
+        preset: 'today',
+        costConfig: COST_55K,
+        now: DEC6_NOW,
+      });
+
+      const dayReport = computeCNCReportSummary({
+        cncJobs: fixtureJobs,
+        startYMD: '2026-12-06',
+        endYMD: '2026-12-06',
+      });
+
+      const queueCompletedDec6 = filterCNCJobsByReportingDimension({
+        jobs: fixtureJobs,
+        startYMD: '2026-12-06',
+        endYMD: '2026-12-06',
+        dateDimension: 'completion_date',
+      });
+      const queueSummary = computeCNCQueueSummary({
+        jobs: queueCompletedDec6,
+        startYMD: '2026-12-06',
+        endYMD: '2026-12-06',
+      });
+
+      assert.equal(dayDash.completedJobsCount, 3);
+      assert.equal(dayReport.completedJobsCount, dayDash.completedJobsCount);
+      assert.equal(queueSummary.completedJobsCount, dayDash.completedJobsCount);
+      assert.equal(dayDash.completedJobValue, 3900); // 1400 + 1600 + 900
+      assert.equal(dayDash.revenueEarned, 3900);
+      assert.equal(dayReport.completedWorkValue, dayDash.completedJobValue);
+      assert.equal(queueSummary.completedJobValue, dayDash.completedJobValue);
+      assert.equal(dayDash.smallMachineHours, '6.5');
+      assert.equal(dayReport.smallMachineHours, '6.5');
+      assert.equal(queueSummary.smallMachineHours, '6.5');
+      assert.equal(dayDash.bigMachineHours, '2.5');
+      assert.equal(dayReport.bigMachineHours, '2.5');
+      assert.equal(queueSummary.bigMachineHours, '2.5');
+
+      // B. Full-month (Dec 2026) Dashboard vs Monthly Report parity
+      const monthDash = computeCNCDashboardMetrics({
+        cncJobs: fixtureJobs,
+        pendingQueueOrders: [],
+        cncTools: [],
+        preset: 'currentmonth',
+        costConfig: COST_55K,
+        now: DEC31_NOW,
+      });
+      const monthReport = computeCNCReportSummary({
+        cncJobs: fixtureJobs,
+        startYMD: '2026-12-01',
+        endYMD: '2026-12-31',
+      });
+
+      assert.equal(monthDash.completedJobsCount, 3);
+      assert.equal(monthReport.completedJobsCount, monthDash.completedJobsCount);
+      assert.equal(monthReport.completedWorkValue, monthDash.completedJobValue);
+      assert.equal(monthDash.completedJobValue, 3900);
+      assert.equal(monthReport.smallMachineHours, monthDash.smallMachineHours);
+      assert.equal(monthReport.bigMachineHours, monthDash.bigMachineHours);
+      assert.equal(monthReport.smallMachineHours, '6.5');
+      assert.equal(monthReport.bigMachineHours, '4.5'); // 2.5h Dec 6 + 2.0h Dec 1 tail from Nov 30 overnight
+    });
+
+    it('6. Updating existing completed CNC jobs preserves confirmed amounts & legacy fields without overwriting with zero', () => {
+      const historicalCompletedJob = makeJob({
+        id: 'hist_1',
+        job_date: '2026-12-06',
+        amount: 2750,
+        status: 'Completed',
+        completion_date: '2026-12-06',
+        billing_status: 'paid',
+        invoice_ref: 'INV-HIST-12',
+      });
+
+      // Simulate preserving existing fields on operational edit (spread `...(editingJob || {})` + resolved amount)
+      const fallbackAmount = resolveConfirmedOrderCNCAmount(undefined, historicalCompletedJob.amount);
+      const updatedRecord: CNCJob = {
+        ...historicalCompletedJob,
+        notes: 'Updated spindle bit note',
+        amount: fallbackAmount,
+      };
+
+      assert.equal(updatedRecord.amount, 2750);
+      assert.equal(updatedRecord.billing_status, 'paid');
+      assert.equal(updatedRecord.invoice_ref, 'INV-HIST-12');
+
+      const dash = computeCNCDashboardMetrics({
+        cncJobs: [updatedRecord],
+        pendingQueueOrders: [],
+        cncTools: [],
+        preset: 'today',
+        costConfig: COST_55K,
+        now: DEC6_NOW,
+      });
+      assert.equal(dash.completedJobValue, 2750);
+      assert.equal(dash.completedJobsCount, 1);
+    });
+
+    it('7. Keeps Small & Big machine hours strictly independent and excludes unmapped/blank machines', () => {
+      assert.equal(resolveNormalizedCNCMachine('small'), 'Small');
+      assert.equal(resolveNormalizedCNCMachine('Big'), 'Big');
+      assert.equal(resolveNormalizedCNCMachine('Small CNC'), 'Unknown');
+      assert.equal(resolveNormalizedCNCMachine('Router-X'), 'Unknown');
+
+      const jobs: CNCJob[] = [
+        makeJob({
+          id: 'mh_small',
+          job_date: '2026-12-06',
+          machine_name: 'Small',
+          start_time: '08:00',
+          stop_time: '16:36', // 516m = 8.6h
+          run_time_minutes: 516,
+          amount: 1000,
+          status: 'Completed',
+        }),
+        makeJob({
+          id: 'mh_big',
+          job_date: '2026-12-06',
+          machine_name: 'Big',
+          start_time: '09:00',
+          stop_time: '15:30', // 390m = 6.5h
+          run_time_minutes: 390,
+          amount: 1000,
+          status: 'Completed',
+        }),
+        makeJob({
+          id: 'mh_unmapped',
+          job_date: '2026-12-06',
+          machine_name: 'Laser',
+          run_time_minutes: 300,
+          amount: 500,
+          status: 'Completed',
+        }),
+      ];
+
+      const dash = computeCNCDashboardMetrics({
+        cncJobs: jobs,
+        pendingQueueOrders: [],
+        cncTools: [],
+        preset: 'today',
+        costConfig: COST_55K,
+        now: DEC6_NOW,
+      });
+
+      assert.equal(dash.smallMachineHours, '8.6');
+      assert.equal(dash.bigMachineHours, '6.5');
+      assert.equal(dash.completedJobValue, 2500);
+    });
+  });
+
 
 
 

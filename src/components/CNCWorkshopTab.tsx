@@ -11,9 +11,6 @@ import {
   StatusLog,  
   CNCJobType,
   CNCJobStatus,
-  CNCBillingStatus,
-  CNCPaymentMode,
-  CNCPaymentTransaction,
   CNCReportingDateDimension,
   CNCToolType,
   CNCToolCondition,
@@ -39,16 +36,13 @@ import { CNCDateFilterBar } from './CNCDateFilterBar';
 import {
   CNCDashboardDatePreset,
   buildCNCStatusCorrectionAuditBundle,
-  canRoleModifyBillingFields,
   canRoleModifyCNCAmount,
   canRoleModifyCostConfig,
   computeCNCDashboardMetrics,
-  computeJobPaymentSummary,
+  computeCNCReportSummary,
   deduplicateCNCJobs,
-  getJobCompletionDateIST,
   getJobOperationalDateIST,
-  isJobInvoiced,
-  sanitizeCostConfigToOperationalTarget,
+  resolveConfirmedOrderCNCAmount,
   toISTDateYMD,
   validateCNCStatusTransition,
 } from './cncDashboardDateFilter';
@@ -354,16 +348,6 @@ export default function CNCWorkshopTab({
     createEmptyTimeSession('session_1'),
   ]);
   const [statusOverrideReason, setStatusOverrideReason] = useState<string>('');
-  const [billingStatus, setBillingStatus] = useState<CNCBillingStatus>('uninvoiced');
-  const [billingDate, setBillingDate] = useState<string>('');
-  const [invoicedAmountInput, setInvoicedAmountInput] = useState<string>('');
-  const [invoiceRefInput, setInvoiceRefInput] = useState<string>('');
-  const [modalPaymentTransactions, setModalPaymentTransactions] = useState<CNCPaymentTransaction[]>([]);
-  const [newPaymentAmount, setNewPaymentAmount] = useState<string>('');
-  const [newPaymentDate, setNewPaymentDate] = useState<string>(() => getKolkataDateString());
-  const [newPaymentMode, setNewPaymentMode] = useState<CNCPaymentMode>('Cash');
-  const [newPaymentRef, setNewPaymentRef] = useState<string>('');
-  const [newPaymentNotes, setNewPaymentNotes] = useState<string>('');
   const [isToolModalOpen, setIsToolModalOpen] = useState(false);
   const [editingJob, setEditingJob] = useState<CNCJob | null>(null);
   const [editingTool, setEditingTool] = useState<CNCTool | null>(null);
@@ -659,7 +643,7 @@ export default function CNCWorkshopTab({
           completion_time: ord.cnc_duration_minutes || 60,
           completion_time_value: ord.cnc_duration_minutes || 60,
           completion_time_unit: 'Minutes',
-          amount: ord.cnc_amount || 0,
+          amount: resolveConfirmedOrderCNCAmount(ord, 0),
           operator_name: 'Unassigned',
           status: ord.cnc_status === 'in_progress' ? 'In Progress' : ord.cnc_status === 'completed' ? 'Completed' : 'Queued',
           isOrderPendingOnly: true,
@@ -813,11 +797,11 @@ export default function CNCWorkshopTab({
       queuedJobs,
       inProgressJobs,
       completedJobs,
-      monthRevenue: currentMonthSnapshot.invoicedRevenue,
+      monthRevenue: currentMonthSnapshot.completedJobValue,
       monthCompletedValue: currentMonthSnapshot.completedJobValue,
       monthCompletedCount: currentMonthSnapshot.completedJobsCount,
       monthMachiningHours: currentMonthSnapshot.machiningHours,
-      currentMonthJobsCount: currentMonthSnapshot.invoicedJobsCount,
+      currentMonthJobsCount: currentMonthSnapshot.completedJobsCount,
       toolsNeedingAttentionCount: currentMonthSnapshot.toolsNeedingAttentionCount,
       activeQueueCount: unlinkedPendingOrders.length,
     };
@@ -956,73 +940,37 @@ export default function CNCWorkshopTab({
     };
   }, [selectedMonth, reportDateFilter]);
 
-  // Filtered jobs for Monthly / Operator / Date Report (IST date window + active deduplicated jobs)
-  const reportFilteredJobs = useMemo(() => {
-    const selectedOpUser =
-      reportOperatorFilter !== 'all'
-        ? allOperators.find((o) => o.id === reportOperatorFilter)
-        : undefined;
-
-    return scopedCncJobs
-      .filter((j) => {
-        const jobYMD = getJobOperationalDateIST(j);
-        if (!jobYMD) return false;
-        if (reportWindowBounds.startYMD && jobYMD < reportWindowBounds.startYMD) return false;
-        if (reportWindowBounds.endYMD && jobYMD > reportWindowBounds.endYMD) return false;
-        if (reportOperatorFilter !== 'all') {
-          if (selectedOpUser) {
-            return jobBelongsToOperator(j, selectedOpUser);
-          }
-          return (
-            j.operator_id === reportOperatorFilter ||
-            j.operator_name?.toLowerCase() === reportOperatorFilter.toLowerCase()
-          );
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        const ymdA = getJobOperationalDateIST(a) || '';
-        const ymdB = getJobOperationalDateIST(b) || '';
-        if (ymdB !== ymdA) return ymdB.localeCompare(ymdA);
-        return (b.created_at || '').localeCompare(a.created_at || '');
-      });
-  }, [scopedCncJobs, reportWindowBounds, reportOperatorFilter, allOperators]);
-
-  // IST-date-split machining minutes in Monthly Report so overnight shifts do not bleed across days/months
-  const reportTotalMinutes = useMemo(
-    () =>
-      reportFilteredJobs.reduce(
-        (sum, j) =>
-          sum + sumCNCJobMachiningMinutesInRange(j, reportWindowBounds.startYMD, reportWindowBounds.endYMD),
-        0
-      ),
-    [reportFilteredJobs, reportWindowBounds]
-  );
-
-  // Authoritative report billing/value separation: invoiced revenue vs total scheduled work value
-  const reportFinancialBreakdown = useMemo(() => {
-    let scheduledWorkValue = 0;
-    let completedWorkValue = 0;
-    let completedJobsCount = 0;
-    let invoicedRevenue = 0;
-    for (const j of reportFilteredJobs) {
-      const amt = Math.max(0, Number(j.amount) || 0);
-      scheduledWorkValue += amt;
-      if (j.status === 'Completed') {
-        completedJobsCount += 1;
-        completedWorkValue += amt;
+  // Operator-scoped job list for Monthly / Date Report
+  const reportOperatorMatchedJobs = useMemo(() => {
+    if (reportOperatorFilter === 'all') return scopedCncJobs;
+    const selectedOpUser = allOperators.find((o) => o.id === reportOperatorFilter);
+    return scopedCncJobs.filter((j) => {
+      if (selectedOpUser) {
+        return jobBelongsToOperator(j, selectedOpUser);
       }
-      if (isJobInvoiced(j)) {
-        invoicedRevenue +=
-          j.invoiced_amount !== undefined && j.invoiced_amount !== null
-            ? Math.max(0, Number(j.invoiced_amount) || 0)
-            : amt;
-      }
-    }
-    return { scheduledWorkValue, completedWorkValue, completedJobsCount, invoicedRevenue };
-  }, [reportFilteredJobs]);
+      return (
+        j.operator_id === reportOperatorFilter ||
+        j.operator_name?.toLowerCase() === reportOperatorFilter.toLowerCase()
+      );
+    });
+  }, [scopedCncJobs, reportOperatorFilter, allOperators]);
 
-  const reportTotalRevenue = reportFinancialBreakdown.invoicedRevenue;
+  // Authoritative Monthly Report summary aligned with Dashboard IST date-dimension rules
+  const reportSummary = useMemo(() => {
+    const isValidBounds = reportDateFilter
+      ? Boolean(reportWindowBounds.startYMD)
+      : Boolean(reportWindowBounds.startYMD && reportWindowBounds.endYMD);
+    return computeCNCReportSummary({
+      cncJobs: reportOperatorMatchedJobs,
+      startYMD: reportWindowBounds.startYMD,
+      endYMD: reportWindowBounds.endYMD,
+      isValid: isValidBounds,
+    });
+  }, [reportOperatorMatchedJobs, reportWindowBounds, reportDateFilter]);
+
+  const reportFilteredJobs = reportSummary.operationalJobs;
+  const reportTotalMinutes = reportSummary.machiningMinutes;
+  const reportTotalRevenue = reportSummary.completedWorkValue;
 
   // Date-filtered CNC Dashboard Metrics (Asia/Kolkata, deduplicated, per-metric timestamps)
   const dashboardMetrics = useMemo(
@@ -1078,11 +1026,11 @@ export default function CNCWorkshopTab({
     switch (cncDatePreset) {
       case 'today':
         return {
-          revenueTitle: "Today's Revenue",
+          revenueTitle: 'Completed Work Value',
           jobsTitle: 'Active Daily Jobs',
           netStatusTitle: "Today's Net Status",
           summaryTitle: "Today's Performance Summary",
-          billedSubtitle: 'Billed today',
+          completedSubtitle: 'Completed today',
           netCardLabel: 'Net Day Surplus',
           overviewCompletedTag: 'Today',
           machiningSubtitle: 'Logged today',
@@ -1091,11 +1039,11 @@ export default function CNCWorkshopTab({
         };
       case 'yesterday':
         return {
-          revenueTitle: "Yesterday's Revenue",
+          revenueTitle: "Yesterday's Completed Work",
           jobsTitle: "Yesterday's Jobs",
           netStatusTitle: "Yesterday's Net Status",
           summaryTitle: "Yesterday's Performance Summary",
-          billedSubtitle: 'Billed yesterday',
+          completedSubtitle: 'Completed yesterday',
           netCardLabel: 'Net Day Surplus',
           overviewCompletedTag: 'Yesterday',
           machiningSubtitle: 'Logged yesterday',
@@ -1104,11 +1052,11 @@ export default function CNCWorkshopTab({
         };
       case '7days':
         return {
-          revenueTitle: '7 Days Revenue',
+          revenueTitle: '7 Days Completed Work',
           jobsTitle: '7 Days Jobs',
           netStatusTitle: '7 Days Net Status',
           summaryTitle: '7 Days Performance Summary',
-          billedSubtitle: 'Billed in 7 days',
+          completedSubtitle: 'Completed in 7 days',
           netCardLabel: 'Net Period Surplus',
           overviewCompletedTag: '7 Days',
           machiningSubtitle: 'Logged in 7 days',
@@ -1117,11 +1065,11 @@ export default function CNCWorkshopTab({
         };
       case '30days':
         return {
-          revenueTitle: '30 Days Revenue',
+          revenueTitle: '30 Days Completed Work',
           jobsTitle: '30 Days Jobs',
           netStatusTitle: '30 Days Net Status',
           summaryTitle: '30 Days Performance Summary',
-          billedSubtitle: 'Billed in 30 days',
+          completedSubtitle: 'Completed in 30 days',
           netCardLabel: 'Net Period Surplus',
           overviewCompletedTag: '30 Days',
           machiningSubtitle: 'Logged in 30 days',
@@ -1130,11 +1078,11 @@ export default function CNCWorkshopTab({
         };
       case 'currentmonth':
         return {
-          revenueTitle: 'Current Month Revenue',
+          revenueTitle: 'Current Month Completed Work',
           jobsTitle: 'Monthly Jobs',
           netStatusTitle: 'Current Month Net Status',
           summaryTitle: 'Current Month Performance Summary',
-          billedSubtitle: 'Billed this month',
+          completedSubtitle: 'Completed this month',
           netCardLabel: 'Net Period Surplus',
           overviewCompletedTag: 'This Month',
           machiningSubtitle: 'Logged this month',
@@ -1143,11 +1091,11 @@ export default function CNCWorkshopTab({
         };
       case 'lastmonth':
         return {
-          revenueTitle: 'Last Month Revenue',
+          revenueTitle: 'Last Month Completed Work',
           jobsTitle: 'Last Month Jobs',
           netStatusTitle: 'Last Month Net Status',
           summaryTitle: 'Last Month Performance Summary',
-          billedSubtitle: 'Billed last month',
+          completedSubtitle: 'Completed last month',
           netCardLabel: 'Net Month Surplus',
           overviewCompletedTag: 'Last Month',
           machiningSubtitle: 'Logged last month',
@@ -1156,11 +1104,11 @@ export default function CNCWorkshopTab({
         };
       case 'all':
         return {
-          revenueTitle: 'All-Time Revenue',
+          revenueTitle: 'All-Time Completed Work',
           jobsTitle: 'All-Time Jobs',
           netStatusTitle: 'All-Time Net Status',
           summaryTitle: 'All-Time Performance Summary',
-          billedSubtitle: 'All-time billed',
+          completedSubtitle: 'All-time completed',
           netCardLabel: 'Net Cumulative Surplus',
           overviewCompletedTag: 'All Time',
           machiningSubtitle: 'All-time logged',
@@ -1169,11 +1117,11 @@ export default function CNCWorkshopTab({
         };
       default:
         return {
-          revenueTitle: 'Custom Range Revenue',
+          revenueTitle: 'Completed Work Value',
           jobsTitle: 'Range Jobs',
           netStatusTitle: 'Range Net Status',
           summaryTitle: 'Range Performance Summary',
-          billedSubtitle: 'Billed in range',
+          completedSubtitle: 'Completed in range',
           netCardLabel: 'Net Period Surplus',
           overviewCompletedTag: 'Custom',
           machiningSubtitle: 'Logged in range',
@@ -1206,7 +1154,7 @@ export default function CNCWorkshopTab({
     const { year: curY, month: curM, day: curDay } = getKolkataDateParts();
     const curPrefix = `${curY}-${String(curM).padStart(2, '0')}`;
     activeAllCncJobs.forEach(j => {
-      const ymd = toISTDateYMD(j.job_date);
+      const ymd = getJobOperationalDateIST(j);
       if (ymd && ymd.startsWith(curPrefix)) {
         dates.add(ymd);
       }
@@ -1275,16 +1223,6 @@ export default function CNCWorkshopTab({
     setStagedProgramFiles([]);
     setTimeSessions([createEmptyTimeSession('session_1')]);
     setStatusOverrideReason('');
-    setBillingStatus('uninvoiced');
-    setBillingDate(localToday);
-    setInvoicedAmountInput(order?.cnc_amount ? String(order.cnc_amount) : isOperator ? '' : '1850');
-    setInvoiceRefInput('');
-    setModalPaymentTransactions([]);
-    setNewPaymentAmount('');
-    setNewPaymentDate(localToday);
-    setNewPaymentMode('Cash');
-    setNewPaymentRef('');
-    setNewPaymentNotes('');
 
     if (order) {
       const cust = customerMap.get(order.customer_id);
@@ -1311,7 +1249,7 @@ export default function CNCWorkshopTab({
         completion_time_minutes: order.cnc_duration_minutes || 0,
         completion_time_value: order.cnc_duration_minutes || 0,
         completion_time_unit: 'Minutes',
-        amount: isOperator ? 0 : (order.cnc_amount || 1850),
+        amount: isOperator ? 0 : resolveConfirmedOrderCNCAmount(order, 1850),
         status: 'In Progress',
         operator_id: defaultOp.id,
         operator_name: defaultOp.name,
@@ -1446,31 +1384,6 @@ export default function CNCWorkshopTab({
     const resolvedStoragePath = job.storagePath || '';
 
     setStatusOverrideReason('');
-    setBillingStatus(
-      job.billing_status || (Number(job.paid_amount || 0) > 0 ? 'invoiced' : 'uninvoiced')
-    );
-    setBillingDate(
-      toISTDateYMD(job.billing_date) ||
-        job.completion_date ||
-        toISTDateYMD(job.completed_at) ||
-        getKolkataDateString()
-    );
-    setInvoicedAmountInput(
-      String(
-        job.invoiced_amount !== undefined && job.invoiced_amount !== null
-          ? job.invoiced_amount
-          : job.amount || 0
-      )
-    );
-    setInvoiceRefInput(job.invoice_ref || '');
-    setModalPaymentTransactions(
-      Array.isArray(job.payment_transactions) ? job.payment_transactions : []
-    );
-    setNewPaymentAmount('');
-    setNewPaymentDate(getKolkataDateString());
-    setNewPaymentMode('Cash');
-    setNewPaymentRef('');
-    setNewPaymentNotes('');
 
     setJobFormData({
       ...job,
@@ -1814,59 +1727,6 @@ export default function CNCWorkshopTab({
     }
   };
 
-  // Record a new partial/full payment transaction in Job Modal ledger
-  const handleAddPaymentTransactionToLedger = () => {
-    setJobFormError(null);
-    if (!canRoleModifyBillingFields(currentUser?.role)) {
-      setJobFormError('Only Admin or Super Admin can record workshop payment transactions.');
-      return;
-    }
-    const amt = Math.round((Number(newPaymentAmount) || 0) * 100) / 100;
-    if (amt <= 0) {
-      setJobFormError('Enter a payment amount greater than ₹0.');
-      return;
-    }
-    const payDateYMD = toISTDateYMD(newPaymentDate) || getKolkataDateString();
-    const targetJobId = editingJob?.id || jobFormData.id || 'draft_job';
-    const newTx: CNCPaymentTransaction = {
-      id: `cnc_pay_${generateUUID().split('-')[0]}_${Date.now()}`,
-      cnc_job_id: targetJobId,
-      payment_date: payDateYMD,
-      amount: amt,
-      payment_mode: newPaymentMode,
-      reference_no: newPaymentRef.trim() || undefined,
-      notes: newPaymentNotes.trim() || undefined,
-      recorded_by: currentUser.name || currentUser.email || currentUser.id,
-      recorded_by_uid: currentUser.auth_uid || currentUser.id,
-      recorded_at: new Date().toISOString(),
-    };
-    setModalPaymentTransactions((prev) => [...prev, newTx]);
-    if (billingStatus === 'uninvoiced') {
-      setBillingStatus('invoiced');
-      if (!billingDate) setBillingDate(payDateYMD);
-    }
-    setNewPaymentAmount('');
-    setNewPaymentRef('');
-    setNewPaymentNotes('');
-  };
-
-  const handleVoidPaymentTransactionInLedger = (txId: string) => {
-    if (!canRoleModifyBillingFields(currentUser?.role)) return;
-    setModalPaymentTransactions((prev) =>
-      prev.map((tx) =>
-        tx.id === txId
-          ? {
-              ...tx,
-              is_voided: true,
-              voided_at: new Date().toISOString(),
-              voided_by: currentUser.id,
-              void_reason: 'Voided by Admin in job ledger',
-            }
-          : tx
-      )
-    );
-  };
-
   // Submit CNC Job Form
   const handleSubmitJobForm = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1959,7 +1819,7 @@ export default function CNCWorkshopTab({
       }
     }
 
-    // Enforce RBAC job amount modification lock (CNC Managers cannot edit amount after invoicing)
+    // Enforce RBAC job amount modification rules (Operators cannot modify amounts)
     const requestedAmount = isOperator
       ? Number(editingJob?.amount || 0)
       : Math.max(0, Number(jobFormData.amount) || 0);
@@ -1969,7 +1829,7 @@ export default function CNCWorkshopTab({
         const amtCheck = canRoleModifyCNCAmount(currentUser.role, editingJob);
         if (!amtCheck.allowed) {
           setJobFormError(
-            amtCheck.reason || 'Amount is locked after invoicing. Request an Admin adjustment.'
+            amtCheck.reason || 'Insufficient permissions to modify job amount.'
           );
           return;
         }
@@ -2057,53 +1917,7 @@ export default function CNCWorkshopTab({
         ? editingJob?.completion_date || toISTDateYMD(resolvedCompletedAt) || istToday
         : undefined;
 
-    // Billing & Payment ledger metadata: Admin can modify; non-Admin preserves existing Phase 1 ledger intact
-    let billingPatch: Partial<CNCJob> = {};
-    if (canRoleModifyBillingFields(currentUser.role)) {
-      const normalizedTxs = modalPaymentTransactions.map((tx) => ({
-        ...tx,
-        cnc_job_id: jobId,
-      }));
-      const parsedInvAmt = invoicedAmountInput.trim() !== ''
-        ? Math.max(0, Number(invoicedAmountInput) || 0)
-        : finalAmount;
-      const candidateBillingStatus: CNCBillingStatus =
-        billingStatus === 'uninvoiced' &&
-        normalizedTxs.some((tx) => !tx.is_voided && Number(tx.amount) > 0)
-          ? 'invoiced'
-          : billingStatus;
-      const summary = computeJobPaymentSummary(
-        {
-          ...(editingJob || {}),
-          id: jobId,
-          amount: finalAmount,
-          invoiced_amount: parsedInvAmt,
-          billing_status: candidateBillingStatus,
-          payment_transactions: normalizedTxs,
-        } as CNCJob
-      );
-
-      const computedBillingStatus: CNCBillingStatus =
-        candidateBillingStatus === 'uninvoiced' && summary.totalPaid <= 0
-          ? 'uninvoiced'
-          : summary.derivedBillingStatus;
-
-      const isBilledNow = computedBillingStatus !== 'uninvoiced';
-      billingPatch = {
-        billing_status: computedBillingStatus,
-        billing_date: isBilledNow
-          ? (toISTDateYMD(billingDate) || editingJob?.billing_date || resolvedCompletionDate || istToday)
-          : undefined,
-        invoiced_amount: isBilledNow ? parsedInvAmt : editingJob?.invoiced_amount,
-        invoice_ref: invoiceRefInput.trim() || undefined,
-        invoiced_at: isBilledNow ? (editingJob?.invoiced_at || nowIso) : editingJob?.invoiced_at,
-        invoiced_by: isBilledNow ? (editingJob?.invoiced_by || currentUser.id) : editingJob?.invoiced_by,
-        paid_amount: summary.totalPaid,
-        payment_transactions: normalizedTxs,
-      };
-    }
-
-    // Preserve ALL historical & Phase 1 fields on existing jobs before applying form updates
+    // Preserve ALL existing fields on historical jobs before applying form updates
     const jobToSave: CNCJob = {
       ...(editingJob || {}),
       id: jobId,
@@ -2164,7 +1978,6 @@ export default function CNCWorkshopTab({
       created_by: editingJob?.created_by || currentUser.id,
       updated_at: nowIso,
       completed_at: resolvedCompletedAt,
-      ...billingPatch,
       ...statusCorrectionPatch,
     };
 
@@ -2253,7 +2066,7 @@ export default function CNCWorkshopTab({
         machine_name: 'Small',
         tool_name: ord.cnc_tool_used || (cncTools[0]?.name || '6mm Ball Nose Bit'),
         run_time_minutes: ord.cnc_duration_minutes || 60,
-        amount: ord.cnc_amount || 1200,
+        amount: resolveConfirmedOrderCNCAmount(ord, 1200),
         status: 'In Progress',
         operator_id: defaultOp.id,
         operator_name: defaultOp.name,
@@ -3046,12 +2859,12 @@ export default function CNCWorkshopTab({
         <div className="space-y-6">
           {/* 4 Top KPI Cards (Desktop 4 cols, Mobile 2×2 grid) */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4">
-            {/* Card 1: Invoiced Revenue (Click to filter Queue by Billing Date) */}
+            {/* Card 1: Completed Work Value (Click to inspect completed jobs counted in this KPI) */}
             <button
               type="button"
-              onClick={() => handleDrilldownToQueue('billing_date', 'all')}
+              onClick={() => handleDrilldownToQueue('completion_date', 'Completed')}
               className="bg-white p-4 rounded-2xl border border-stone-200/80 hover:border-teal-300 shadow-xs flex flex-col justify-between text-left transition cursor-pointer"
-              title="Click to inspect invoiced jobs counted in this KPI"
+              title="Click to inspect completed jobs counted in Completed Work Value"
             >
               <div className="flex items-center justify-between w-full">
                 <span className="text-[10px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider">
@@ -3064,7 +2877,7 @@ export default function CNCWorkshopTab({
               <div className="my-2">
                 <div className="flex items-baseline gap-2 flex-wrap">
                   <span className="text-2xl sm:text-3xl font-black text-slate-900 font-display tracking-tight">
-                    ₹{dashboardMetrics.revenueEarned.toLocaleString('en-IN')}
+                    ₹{dashboardMetrics.completedJobValue.toLocaleString('en-IN')}
                   </span>
                   <span className={`text-[10px] sm:text-[11px] font-extrabold px-2 py-0.5 rounded-md ${
                     dashboardMetrics.isSurplus
@@ -3077,11 +2890,8 @@ export default function CNCWorkshopTab({
                   </span>
                 </div>
               </div>
-              <div className="text-[11px] text-slate-500 font-medium space-y-0.5">
-                <div>vs ₹{Math.round(dashboardMetrics.periodBreakEvenTarget).toLocaleString('en-IN')} break-even target</div>
-                <div className="text-[10px] text-slate-400">
-                  Paid ₹{dashboardMetrics.receivedPayments.toLocaleString('en-IN')} • Due ₹{dashboardMetrics.outstandingInvoicedBalance.toLocaleString('en-IN')}
-                </div>
+              <div className="text-[11px] text-slate-500 font-medium">
+                vs ₹{Math.round(dashboardMetrics.periodBreakEvenTarget).toLocaleString('en-IN')} daily break-even target
               </div>
             </button>
 
@@ -3146,6 +2956,11 @@ export default function CNCWorkshopTab({
                   </span>
                   <span className="text-xs sm:text-sm font-bold text-slate-500">completed</span>
                 </div>
+                {canViewTotalRevenue && dashboardMetrics.completedJobValue > 0 && (
+                  <div className="text-[10px] text-slate-500 font-semibold mt-0.5">
+                    Work value ₹{dashboardMetrics.completedJobValue.toLocaleString('en-IN')}
+                  </div>
+                )}
               </div>
               <div className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap">
                 <span className="flex items-center gap-1 text-emerald-700 font-semibold">
@@ -3228,7 +3043,7 @@ export default function CNCWorkshopTab({
                       {dashboardSectionLabels.summaryTitle}
                     </h2>
                     <p className="text-xs text-slate-500 font-medium">
-                      Real-time milling billing against fixed overhead targets
+                      Real-time milling output against fixed overhead targets
                     </p>
                   </div>
                   <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-teal-50 text-[#115e59] border border-teal-200 shrink-0 flex items-center gap-1.5">
@@ -3240,7 +3055,7 @@ export default function CNCWorkshopTab({
                 {/* Mobile Sub-header (when expanded) */}
                 <div className="flex md:hidden items-center justify-between gap-2 pt-3">
                   <p className="text-xs text-slate-500 font-medium leading-tight">
-                    Real-time milling billing against fixed overhead targets
+                    Real-time milling output against fixed overhead targets
                   </p>
                   <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-teal-50 text-[#115e59] border border-teal-200 shrink-0 flex items-center gap-1">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#115e59]" />
@@ -3259,11 +3074,13 @@ export default function CNCWorkshopTab({
                   </div>
 
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
-                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Revenue Earned</div>
+                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Completed Work Value</div>
                     <div className="text-lg sm:text-xl font-black text-slate-900 mt-1 font-display">
-                      ₹{dashboardMetrics.revenueEarned.toLocaleString('en-IN')}
+                      ₹{dashboardMetrics.completedJobValue.toLocaleString('en-IN')}
                     </div>
-                    <div className="text-[10px] text-emerald-700 font-semibold mt-0.5">{dashboardSectionLabels.billedSubtitle}</div>
+                    <div className="text-[10px] text-emerald-700 font-semibold mt-0.5">
+                      {dashboardSectionLabels.completedSubtitle} ({dashboardMetrics.completedJobsCount})
+                    </div>
                   </div>
 
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
@@ -3324,21 +3141,21 @@ export default function CNCWorkshopTab({
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                     <div className={`p-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border ${
-                      dashboardMetrics.revenueEarned >= dashboardMetrics.periodBreakEvenTarget
+                      dashboardMetrics.completedJobValue >= dashboardMetrics.periodBreakEvenTarget
                         ? 'bg-emerald-50/80 border-emerald-200 text-emerald-800'
                         : 'bg-slate-50 border-slate-200 text-slate-500'
                     }`}>
-                      <CheckCircle2 size={14} className={dashboardMetrics.revenueEarned >= dashboardMetrics.periodBreakEvenTarget ? 'text-emerald-600' : 'text-slate-400'} />
-                      <span>Break-even target (₹{Math.round(dashboardMetrics.periodBreakEvenTarget).toLocaleString('en-IN')}) {dashboardMetrics.revenueEarned >= dashboardMetrics.periodBreakEvenTarget ? 'passed' : 'pending'}</span>
+                      <CheckCircle2 size={14} className={dashboardMetrics.completedJobValue >= dashboardMetrics.periodBreakEvenTarget ? 'text-emerald-600' : 'text-slate-400'} />
+                      <span>Break-even target (₹{Math.round(dashboardMetrics.periodBreakEvenTarget).toLocaleString('en-IN')}) {dashboardMetrics.completedJobValue >= dashboardMetrics.periodBreakEvenTarget ? 'passed' : 'pending'}</span>
                     </div>
 
                     <div className={`p-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border ${
-                      dashboardMetrics.revenueEarned >= dashboardMetrics.periodRecommendedTarget
+                      dashboardMetrics.completedJobValue >= dashboardMetrics.periodRecommendedTarget
                         ? 'bg-teal-50/80 border-teal-200 text-teal-800'
                         : 'bg-slate-50 border-slate-200 text-slate-500'
                     }`}>
-                      <CheckCircle2 size={14} className={dashboardMetrics.revenueEarned >= dashboardMetrics.periodRecommendedTarget ? 'text-[#115e59]' : 'text-slate-400'} />
-                      <span>Recommended target (₹{Math.round(dashboardMetrics.periodRecommendedTarget).toLocaleString('en-IN')}) {dashboardMetrics.revenueEarned >= dashboardMetrics.periodRecommendedTarget ? 'passed!' : 'pending'}</span>
+                      <CheckCircle2 size={14} className={dashboardMetrics.completedJobValue >= dashboardMetrics.periodRecommendedTarget ? 'text-[#115e59]' : 'text-slate-400'} />
+                      <span>Recommended target (₹{Math.round(dashboardMetrics.periodRecommendedTarget).toLocaleString('en-IN')}) {dashboardMetrics.completedJobValue >= dashboardMetrics.periodRecommendedTarget ? 'passed!' : 'pending'}</span>
                     </div>
                   </div>
                 </div>
@@ -3535,7 +3352,7 @@ export default function CNCWorkshopTab({
                       Current Month Financial Progress
                     </h2>
                     <p className="text-xs text-slate-500 font-medium">
-                      {currentMonthName} Billing vs ₹{monthlyCostTarget.toLocaleString('en-IN')} Monthly Fixed Target
+                      {currentMonthName} Output vs ₹{monthlyCostTarget.toLocaleString('en-IN')} Monthly Fixed Target
                     </p>
                   </div>
                   <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-stone-100 text-stone-700 border border-stone-200 shrink-0">
@@ -3546,7 +3363,7 @@ export default function CNCWorkshopTab({
                 {/* Mobile Sub-header (when expanded) */}
                 <div className="flex md:hidden items-center justify-between gap-2 pt-3">
                   <p className="text-xs text-slate-500 font-medium leading-tight">
-                    {currentMonthName} Billing vs ₹{monthlyCostTarget.toLocaleString('en-IN')}
+                    {currentMonthName} Output vs ₹{monthlyCostTarget.toLocaleString('en-IN')}
                   </p>
                   <span className="px-2 py-0.5 rounded-lg text-[11px] font-bold bg-stone-100 text-stone-700 border border-stone-200 shrink-0">
                     Day {daysWorkedCount} of {costConfig.workingDays}
@@ -3556,12 +3373,9 @@ export default function CNCWorkshopTab({
                 {/* 4 Stat Boxes */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
-                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Invoiced Revenue</div>
+                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Completed Work Value</div>
                     <div className="text-base font-black text-slate-900 mt-1 font-display">
-                      ₹{metrics.monthRevenue.toLocaleString('en-IN')}
-                    </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">
-                      Completed work: ₹{metrics.monthCompletedValue.toLocaleString('en-IN')}
+                      ₹{metrics.monthCompletedValue.toLocaleString('en-IN')}
                     </div>
                   </div>
 
@@ -3582,11 +3396,8 @@ export default function CNCWorkshopTab({
                   </div>
 
                   <div className="bg-slate-50/80 border border-slate-200/70 p-3 rounded-xl">
-                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Jobs Billed</div>
+                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Jobs Completed</div>
                     <div className="text-base font-black text-slate-900 mt-1 font-display">
-                      {metrics.currentMonthJobsCount} billed
-                    </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">
                       {metrics.monthCompletedCount} completed
                     </div>
                   </div>
@@ -3852,8 +3663,6 @@ export default function CNCWorkshopTab({
                   >
                     <option value="job_date">By Work Date</option>
                     <option value="completion_date">By Completion Date</option>
-                    <option value="billing_date">By Billing Date</option>
-                    <option value="payment_date">By Payment Date</option>
                   </select>
                 </div>
 
@@ -4051,8 +3860,6 @@ export default function CNCWorkshopTab({
                 >
                   <option value="job_date">Work Date</option>
                   <option value="completion_date">Completion</option>
-                  <option value="billing_date">Billing</option>
-                  <option value="payment_date">Payment</option>
                 </select>
 
                 <select
@@ -4218,7 +4025,7 @@ export default function CNCWorkshopTab({
                         )}
                       </td>
                       {!isOperator && (
-                        <td className="py-3 px-3 text-right font-bold text-stone-900">
+                        <td className="py-3 px-3 text-right font-bold text-stone-900 whitespace-nowrap">
                           ₹{Number(item.amount || 0).toLocaleString('en-IN')}
                         </td>
                       )}
@@ -4492,7 +4299,7 @@ export default function CNCWorkshopTab({
                       {/* Section 2: Time & Running Log */}
                       <div className="bg-white p-2.5 rounded-lg border border-stone-200/80 space-y-2">
                         <div className="text-[10px] font-extrabold text-teal-800 uppercase tracking-wider border-b border-stone-100 pb-1">
-                          {isOperator ? 'Time & Machine Log' : 'Time & Billing'}
+                          {isOperator ? 'Time & Machine Log' : 'Time & Production'}
                         </div>
 
                         <div className="grid grid-cols-2 gap-x-2 gap-y-1.5 text-[11px]">
@@ -4527,7 +4334,7 @@ export default function CNCWorkshopTab({
 
                           {!isOperator && (
                             <div className="col-span-2 pt-1 border-t border-stone-100 flex items-center justify-between">
-                              <span className="text-[9px] font-bold text-stone-500 uppercase tracking-wider">Amount / Billing</span>
+                              <span className="text-[9px] font-bold text-stone-500 uppercase tracking-wider">Amount (₹)</span>
                               <span className="font-black text-xs text-teal-900 font-display">
                                 ₹{Number(amount || 0).toLocaleString('en-IN')}
                               </span>
@@ -5431,18 +5238,18 @@ export default function CNCWorkshopTab({
                 {reportFilteredJobs.length}
               </div>
               <span className="text-[11px] text-stone-500 mt-1 block">
-                {reportFinancialBreakdown.completedJobsCount} completed • {reportDateFilter ? `On ${formatDateDDMMYYYY(reportDateFilter)}` : `In month ${selectedMonth}`}
+                {reportSummary.completedJobsCount} completed • {reportDateFilter ? `On ${formatDateDDMMYYYY(reportDateFilter)}` : `In month ${selectedMonth}`}
               </span>
             </div>
 
             {canViewTotalRevenue && (
               <div className="bg-white p-5 rounded-2xl border border-stone-200 shadow-xs">
-                <span className="text-xs text-stone-500 font-semibold block">Invoiced Workshop Revenue</span>
+                <span className="text-xs text-stone-500 font-semibold block">Completed Work Value</span>
                 <div className="text-3xl font-black text-emerald-700 mt-2 font-display">
                   ₹{reportTotalRevenue.toLocaleString('en-IN')}
                 </div>
                 <span className="text-[11px] text-stone-500 mt-1 block">
-                  Completed: ₹{reportFinancialBreakdown.completedWorkValue.toLocaleString('en-IN')} • Work value: ₹{reportFinancialBreakdown.scheduledWorkValue.toLocaleString('en-IN')}
+                  {reportSummary.completedJobsCount} completed • Total scheduled: ₹{reportSummary.scheduledWorkValue.toLocaleString('en-IN')}
                 </span>
               </div>
             )}
@@ -5452,8 +5259,8 @@ export default function CNCWorkshopTab({
               <div className="text-3xl font-black text-cyan-800 mt-2 font-display font-mono">
                 {formatMinutesToHHMM(reportTotalMinutes)}
               </div>
-              <span className="text-[11px] text-stone-400 mt-1 block">
-                {(reportTotalMinutes / 60).toFixed(1)} hours cumulative spindle runtime
+              <span className="text-[11px] text-stone-500 mt-1 block">
+                Small: {reportSummary.smallMachineHours} hrs • Big: {reportSummary.bigMachineHours} hrs ({(reportTotalMinutes / 60).toFixed(1)}h total)
               </span>
             </div>
           </div>
@@ -5462,9 +5269,7 @@ export default function CNCWorkshopTab({
           <div className="bg-white rounded-2xl border border-stone-200 shadow-xs overflow-hidden">
             <div className="p-4 bg-stone-50 border-b border-stone-200 font-bold text-xs text-stone-800 flex items-center justify-between">
               <span>
-                {canViewTotalRevenue
-                  ? `Itemized CNC Carving Billing Log (${reportDateFilter ? formatDateDDMMYYYY(reportDateFilter) : selectedMonth})`
-                  : `Itemized CNC Carving Job Log (${reportDateFilter ? formatDateDDMMYYYY(reportDateFilter) : selectedMonth})`}
+                {`Itemized CNC Carving Job Log (${reportDateFilter ? formatDateDDMMYYYY(reportDateFilter) : selectedMonth})`}
               </span>
               <span className="text-[11px] text-stone-500 font-normal">
                 {reportFilteredJobs.length} entries
@@ -5516,7 +5321,7 @@ export default function CNCWorkshopTab({
                         )}
                       </td>
                       {canViewTotalRevenue && (
-                        <td className="p-3 text-right font-bold text-stone-900">
+                        <td className="p-3 text-right font-bold text-stone-900 whitespace-nowrap">
                           ₹{Number(j.amount || 0).toLocaleString('en-IN')}
                         </td>
                       )}
@@ -6125,7 +5930,7 @@ export default function CNCWorkshopTab({
                   )}
                 </div>
 
-                {/* Field 7: Amount / Billing (₹) - Restricted from CNC Operators & Locked post-invoicing for Managers */}
+                {/* Field 7: Amount (₹) - Restricted from CNC Operators */}
                 {!isOperator && (() => {
                   const amtPerm = editingJob
                     ? canRoleModifyCNCAmount(currentUser.role, editingJob)
@@ -6134,14 +5939,8 @@ export default function CNCWorkshopTab({
                     <div>
                       <div className="flex items-center justify-between mb-1">
                         <label className="text-xs font-semibold text-stone-700">
-                          <span className="md:hidden font-bold">7. </span>Amount / Billing (₹)
+                          <span className="md:hidden font-bold">7. </span>Amount (₹)
                         </label>
-                        {!amtPerm.allowed && (
-                          <span className="text-[10px] font-bold text-amber-800 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 inline-flex items-center gap-1">
-                            <Lock size={10} />
-                            Invoiced Lock
-                          </span>
-                        )}
                       </div>
                       <div className="relative">
                         <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 font-bold text-xs">₹</span>
@@ -6590,181 +6389,7 @@ export default function CNCWorkshopTab({
                   </div>
                 )}
 
-                {/* Field 13: Admin Billing & Payment Ledger (Strictly Admin / Super Admin) */}
-                {canRoleModifyBillingFields(currentUser.role) && (() => {
-                  const ledgerSummary = computeJobPaymentSummary(
-                    {
-                      ...(editingJob || {}),
-                      id: editingJob?.id || jobFormData.id || 'draft_job',
-                      amount: Number(jobFormData.amount) || 0,
-                      invoiced_amount: invoicedAmountInput.trim() !== ''
-                        ? Math.max(0, Number(invoicedAmountInput) || 0)
-                        : Number(jobFormData.amount) || 0,
-                      billing_status: billingStatus,
-                      payment_transactions: modalPaymentTransactions,
-                    } as CNCJob
-                  );
-                  return (
-                    <div className="col-span-1 md:col-span-2 bg-stone-50/80 p-3.5 rounded-2xl border border-stone-200 space-y-3">
-                      <div className="flex items-center justify-between flex-wrap gap-2">
-                        <span className="text-xs font-bold text-slate-900">
-                          Billing & Payment Ledger (Admin)
-                        </span>
-                        <div className="flex items-center gap-3 text-[11px] font-bold">
-                          <span className="text-emerald-700">
-                            Paid: ₹{ledgerSummary.totalPaid.toLocaleString('en-IN')}
-                          </span>
-                          <span className="text-amber-800">
-                            Balance Due: ₹{ledgerSummary.balanceDue.toLocaleString('en-IN')}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                        <div>
-                          <label className="text-[10px] font-bold text-stone-600 block mb-1">Billing Status</label>
-                          <select
-                            value={billingStatus}
-                            onChange={(e) => setBillingStatus(e.target.value as CNCBillingStatus)}
-                            className="w-full px-2.5 py-2 bg-white border border-stone-200 rounded-xl text-xs font-semibold text-stone-800"
-                          >
-                            <option value="uninvoiced">Uninvoiced</option>
-                            <option value="invoiced">Invoiced</option>
-                            <option value="partially_paid">Partially Paid</option>
-                            <option value="paid">Paid</option>
-                          </select>
-                        </div>
-
-                        <div>
-                          <label className="text-[10px] font-bold text-stone-600 block mb-1">Billing Date (IST)</label>
-                          <input
-                            type="date"
-                            value={billingDate}
-                            onChange={(e) => setBillingDate(e.target.value)}
-                            className="w-full px-2.5 py-2 bg-white border border-stone-200 rounded-xl text-xs font-medium text-stone-800"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="text-[10px] font-bold text-stone-600 block mb-1">Invoiced Amount (₹)</label>
-                          <input
-                            type="number"
-                            min="0"
-                            value={invoicedAmountInput}
-                            onChange={(e) => setInvoicedAmountInput(e.target.value)}
-                            className="w-full px-2.5 py-2 bg-white border border-stone-200 rounded-xl text-xs font-bold text-stone-900"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="text-[10px] font-bold text-stone-600 block mb-1">Invoice Ref</label>
-                          <input
-                            type="text"
-                            value={invoiceRefInput}
-                            onChange={(e) => setInvoiceRefInput(e.target.value)}
-                            placeholder="INV-..."
-                            className="w-full px-2.5 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-800"
-                          />
-                        </div>
-                      </div>
-
-                      {modalPaymentTransactions.length > 0 && (
-                        <div className="space-y-1.5">
-                          <div className="text-[10px] font-bold text-stone-500 uppercase tracking-wider">
-                            Payment Transactions
-                          </div>
-                          <div className="space-y-1">
-                            {modalPaymentTransactions.map((tx) => (
-                              <div
-                                key={tx.id}
-                                className={`px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
-                                  tx.is_voided
-                                    ? 'bg-stone-100 border-stone-200 text-stone-400 line-through'
-                                    : 'bg-white border-stone-200 text-stone-800'
-                                }`}
-                              >
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span className="font-bold">₹{Number(tx.amount).toLocaleString('en-IN')}</span>
-                                  <span>• {formatDateDDMMYYYY(tx.payment_date)}</span>
-                                  <span>• {tx.payment_mode}</span>
-                                  {tx.reference_no && <span className="font-mono text-stone-500">#{tx.reference_no}</span>}
-                                </div>
-                                {!tx.is_voided ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleVoidPaymentTransactionInLedger(tx.id)}
-                                    className="px-2 py-0.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded text-[10px] font-bold cursor-pointer"
-                                  >
-                                    Void
-                                  </button>
-                                ) : (
-                                  <span className="text-[10px] font-bold">Voided</span>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 items-end pt-1 border-t border-stone-200/80">
-                        <div>
-                          <label className="text-[10px] font-semibold text-stone-600 block mb-0.5">Payment (₹)</label>
-                          <input
-                            type="number"
-                            min="0"
-                            value={newPaymentAmount}
-                            onChange={(e) => setNewPaymentAmount(e.target.value)}
-                            placeholder="0"
-                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-xs font-bold text-stone-900"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-semibold text-stone-600 block mb-0.5">Date</label>
-                          <input
-                            type="date"
-                            value={newPaymentDate}
-                            onChange={(e) => setNewPaymentDate(e.target.value)}
-                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-xs text-stone-800"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-semibold text-stone-600 block mb-0.5">Mode</label>
-                          <select
-                            value={newPaymentMode}
-                            onChange={(e) => setNewPaymentMode(e.target.value as CNCPaymentMode)}
-                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-xs text-stone-800"
-                          >
-                            <option value="Cash">Cash</option>
-                            <option value="UPI">UPI</option>
-                            <option value="Bank Transfer">Bank Transfer</option>
-                            <option value="Card">Card</option>
-                            <option value="Cheque">Cheque</option>
-                            <option value="Adjustment">Adjustment</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-semibold text-stone-600 block mb-0.5">Ref / Note</label>
-                          <input
-                            type="text"
-                            value={newPaymentRef}
-                            onChange={(e) => setNewPaymentRef(e.target.value)}
-                            placeholder="UPI / Cash ref"
-                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-xs text-stone-800"
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleAddPaymentTransactionToLedger}
-                          className="px-3 py-1.5 bg-[#115e59] hover:bg-[#0f4c4a] text-white rounded-lg text-xs font-bold cursor-pointer"
-                        >
-                          + Add Payment
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {/* Field 14: Job Description */}
+                {/* Field 13: Job Description */}
                 <div className="col-span-1 md:col-span-2">
                   <label className="text-xs font-semibold text-stone-700 block mb-1">
                     Job Description

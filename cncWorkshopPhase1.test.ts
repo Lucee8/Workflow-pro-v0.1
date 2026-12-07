@@ -7,26 +7,22 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CNCJob,
-  CNCPaymentTransaction,
   CNCTool,
   Order,
 } from './src/types';
 import {
   CNC_DATE_FILTER_OPTIONS,
   buildCNCStatusCorrectionAuditBundle,
-  canRoleModifyBillingFields,
   canRoleModifyCNCAmount,
   canRoleModifyCostConfig,
   canRolePurgeCNCJob,
   canRoleSoftDeleteCNCJob,
   computeCNCDashboardMetrics,
-  computeJobPaymentSummary,
   deduplicateCNCJobs,
   detectSuspectedDuplicateCNCJobs,
   getCNCDateFilterBounds,
-  getJobBillingDateIST,
   getJobCompletionDateIST,
-  isJobInvoiced,
+  resolveConfirmedOrderCNCAmount,
   sanitizeCostConfigToOperationalTarget,
   validateCNCStatusTransition,
 } from './src/components/cncDashboardDateFilter';
@@ -69,19 +65,6 @@ function makeJob(overrides: Partial<CNCJob> = {}): CNCJob {
     status: overrides.status || 'Completed',
     created_at: overrides.created_at || '2026-12-05T10:00:00+05:30',
     created_by: overrides.created_by || 'admin_1',
-    ...overrides,
-  };
-}
-
-function makePayment(overrides: Partial<CNCPaymentTransaction> = {}): CNCPaymentTransaction {
-  return {
-    id: overrides.id || 'pay_1',
-    cnc_job_id: overrides.cnc_job_id || 'job_1',
-    amount: overrides.amount ?? 1000,
-    payment_date: overrides.payment_date || '2026-12-05',
-    payment_mode: overrides.payment_mode || 'UPI',
-    recorded_by: overrides.recorded_by || 'admin_1',
-    recorded_at: overrides.recorded_at || '2026-12-05T14:00:00+05:30',
     ...overrides,
   };
 }
@@ -189,12 +172,10 @@ describe('CNC Phase 1: Dashboard Date Presets & Asia/Kolkata Attribution', () =>
 
     assert.equal(dec5Metrics.completedJobsCount, 5);
     assert.equal(dec5Metrics.completedJobValue, 3550);
-    assert.equal(dec5Metrics.invoicedRevenue, 3550);
     assert.equal(dec5Metrics.revenueEarned, 3550);
 
     assert.equal(dec6Metrics.completedJobsCount, 0);
     assert.equal(dec6Metrics.completedJobValue, 0);
-    assert.equal(dec6Metrics.invoicedRevenue, 0);
     assert.equal(dec6Metrics.revenueEarned, 0);
   });
 
@@ -204,8 +185,6 @@ describe('CNC Phase 1: Dashboard Date Presets & Asia/Kolkata Attribution', () =>
       job_date: 'invalid-date',
       completion_date: '2026-02-31',
       completed_at: 'not-a-timestamp',
-      billing_status: 'invoiced',
-      billing_date: '',
       created_at: '',
       status: 'Completed',
       amount: 5000,
@@ -221,13 +200,13 @@ describe('CNC Phase 1: Dashboard Date Presets & Asia/Kolkata Attribution', () =>
     });
 
     assert.equal(todayMetrics.completedJobsCount, 0);
-    assert.equal(todayMetrics.invoicedRevenue, 0);
+    assert.equal(todayMetrics.completedJobValue, 0);
     assert.equal(todayMetrics.machiningMinutes, 0);
   });
 });
 
-describe('CNC Phase 1: Financial Separation (Completed vs. Invoiced vs. Individual Partial Payments)', () => {
-  it('does NOT count uninvoiced completed jobs or legacy unset-billing jobs as Invoiced Revenue', () => {
+describe('CNC Phase 1: Completed Work Value & Order Amount Carryover', () => {
+  it('recognizes all Completed jobs regardless of legacy billing fields while excluding active/pending jobs', () => {
     const jobs: CNCJob[] = [
       makeJob({
         id: 'completed_uninvoiced',
@@ -250,6 +229,12 @@ describe('CNC Phase 1: Financial Separation (Completed vs. Invoiced vs. Individu
         status: 'In Progress',
         amount: 8000,
       }),
+      makeJob({
+        id: 'rework_not_completed',
+        job_date: '2026-12-06',
+        status: 'Rework',
+        amount: 1200,
+      }),
     ];
 
     const metrics = computeCNCDashboardMetrics({
@@ -263,104 +248,16 @@ describe('CNC Phase 1: Financial Separation (Completed vs. Invoiced vs. Individu
 
     assert.equal(metrics.completedJobsCount, 2);
     assert.equal(metrics.completedJobValue, 7000);
-    assert.equal(metrics.uninvoicedCompletedCount, 2);
-    assert.equal(metrics.uninvoicedCompletedValue, 7000);
-    assert.equal(metrics.invoicedRevenue, 0);
-    assert.equal(metrics.revenueEarned, 0);
-    assert.equal(metrics.receivedPayments, 0);
-    assert.equal(metrics.targetAchievementPct, 0);
-    assert.equal(metrics.isSurplus, false);
+    assert.equal(metrics.revenueEarned, 7000);
+    assert.equal(metrics.isSurplus, true);
+    assert.ok(metrics.targetAchievementPct > 100);
   });
 
-  it('aggregates multiple partial payments on separate payment_dates and ignores voided transactions', () => {
-    const invoicedJob = makeJob({
-      id: 'inv_job_1',
-      job_number: 'CNC-2026-200',
-      job_date: '2026-12-04',
-      completion_date: '2026-12-05',
-      billing_status: 'partially_paid',
-      billing_date: '2026-12-05',
-      amount: 10000,
-      invoiced_amount: 10000,
-      status: 'Completed',
-    });
-
-    const payments: CNCPaymentTransaction[] = [
-      makePayment({
-        id: 'tx_1',
-        cnc_job_id: 'inv_job_1',
-        amount: 4000,
-        payment_date: '2026-12-06',
-        payment_mode: 'UPI',
-      }),
-      makePayment({
-        id: 'tx_2',
-        cnc_job_id: 'inv_job_1',
-        amount: 3500,
-        payment_date: '2026-12-08',
-        payment_mode: 'Bank Transfer',
-      }),
-      makePayment({
-        id: 'tx_voided',
-        cnc_job_id: 'inv_job_1',
-        amount: 2000,
-        payment_date: '2026-12-06',
-        is_voided: true,
-      }),
-    ];
-
-    const paymentSummary = computeJobPaymentSummary(invoicedJob, payments);
-    assert.equal(paymentSummary.invoicedAmount, 10000);
-    assert.equal(paymentSummary.totalPaid, 7500);
-    assert.equal(paymentSummary.balanceDue, 2500);
-    assert.equal(paymentSummary.derivedBillingStatus, 'partially_paid');
-
-    // Dec 5: Invoiced revenue recognized on billing_date = ₹10,000; cash received = ₹0
-    const dec5 = computeCNCDashboardMetrics({
-      cncJobs: [invoicedJob],
-      pendingQueueOrders: [],
-      cncTools: [],
-      preset: 'custom',
-      customStart: '2026-12-05',
-      customEnd: '2026-12-05',
-      costConfig: DEFAULT_COST_CONFIG,
-      paymentTransactions: payments,
-      now: DEC_6_IST_NOW,
-    });
-    assert.equal(dec5.invoicedRevenue, 10000);
-    assert.equal(dec5.receivedPayments, 0);
-    assert.equal(dec5.outstandingInvoicedBalance, 2500);
-
-    // Dec 6: Invoiced revenue = ₹0; partial payment #1 = ₹4,000 (voided ₹2,000 ignored)
-    const dec6 = computeCNCDashboardMetrics({
-      cncJobs: [invoicedJob],
-      pendingQueueOrders: [],
-      cncTools: [],
-      preset: 'today',
-      costConfig: DEFAULT_COST_CONFIG,
-      paymentTransactions: payments,
-      now: DEC_6_IST_NOW,
-    });
-    assert.equal(dec6.invoicedRevenue, 0);
-    assert.equal(dec6.receivedPayments, 4000);
-    assert.equal(dec6.paymentTransactionsCount, 1);
-
-    // Dec 5 - Dec 8: Full invoiced ₹10,000, total partial payments ₹7,500, balance due ₹2,500
-    const span = computeCNCDashboardMetrics({
-      cncJobs: [invoicedJob],
-      pendingQueueOrders: [],
-      cncTools: [],
-      preset: 'custom',
-      customStart: '2026-12-05',
-      customEnd: '2026-12-08',
-      costConfig: DEFAULT_COST_CONFIG,
-      paymentTransactions: payments,
-      now: DEC_6_IST_NOW,
-    });
-    assert.equal(span.invoicedRevenue, 10000);
-    assert.equal(span.receivedPayments, 7500);
-    assert.equal(span.paymentTransactionsCount, 2);
-    assert.equal(span.outstandingInvoicedBalance, 2500);
+  it('carries confirmed Order total_amount into CNC job amount when cnc_amount is unset', () => {
+    assert.equal(resolveConfirmedOrderCNCAmount({ total_amount: 14500 }), 14500);
+    assert.equal(resolveConfirmedOrderCNCAmount({ cnc_amount: 3200, total_amount: 14500 }), 3200);
+    assert.equal(resolveConfirmedOrderCNCAmount({ cnc_amount: 0, total_amount: 8900 }, 1850), 8900);
+    assert.equal(resolveConfirmedOrderCNCAmount(null, 1200), 1200);
   });
 });
 
@@ -554,20 +451,6 @@ describe('CNC Phase 1: Dashboard vs. Job Queue Same-Dimension Consistency', () =
       dashToday.completedJobValue
     );
 
-    // Queue filtered by billing_date === Dashboard Invoiced Revenue
-    const queueByBilling = filterCNCJobsByReportingDimension({
-      jobs,
-      startYMD: todayBounds.startYMD,
-      endYMD: todayBounds.endYMD,
-      isValid: todayBounds.isValid,
-      dateDimension: 'billing_date',
-    });
-    assert.equal(queueByBilling.length, dashToday.invoicedJobsCount);
-    assert.equal(
-      queueByBilling.reduce((s, j) => s + (j.invoiced_amount ?? j.amount), 0),
-      dashToday.invoicedRevenue
-    );
-
     // Dec 5 (yesterday): dim_1 appears in Completed Jobs because original job_date is Dec 5
     const yestBounds = getCNCDateFilterBounds('yesterday', undefined, undefined, DEC_6_IST_NOW);
     const dashYest = computeCNCDashboardMetrics({
@@ -668,7 +551,7 @@ describe('CNC Phase 1: Multi-Stage Order Jobs, Duplicate Detection & Soft Delete
       now: DEC_6_IST_NOW,
     });
     assert.equal(metrics.completedJobsCount, 3);
-    assert.equal(metrics.invoicedRevenue, 4000);
+    assert.equal(metrics.completedJobValue, 4000);
     assert.equal(metrics.suspectedDuplicateClusters.length, 0);
   });
 });
@@ -719,20 +602,17 @@ describe('CNC Phase 1: Manager Target Projection, Amount Lock, Deletion & Atomic
     assert.equal(canRoleModifyCostConfig('cnc_operator'), false);
   });
 
-  it('enforces Manager amount edit on uninvoiced jobs only, locking once invoiced, and Admin-only purge', () => {
-    const uninvoicedJob = makeJob({ billing_status: 'uninvoiced' });
-    const invoicedJob = makeJob({ billing_status: 'invoiced', invoiced_amount: 2000 });
+  it('allows Admin and CNC Manager amount updates without invoice locking and enforces Admin-only purge', () => {
+    const jobA = makeJob({ billing_status: 'uninvoiced' });
+    const legacyInvoicedJob = makeJob({ billing_status: 'invoiced', invoiced_amount: 2000 });
 
-    assert.equal(canRoleModifyCNCAmount('cnc_workshop', uninvoicedJob).allowed, true);
-    assert.equal(canRoleModifyCNCAmount('cnc_manager', uninvoicedJob).allowed, true);
-    assert.equal(canRoleModifyCNCAmount('cnc_workshop', invoicedJob).allowed, false);
-    assert.equal(canRoleModifyCNCAmount('cnc_manager', invoicedJob).allowed, false);
+    assert.equal(canRoleModifyCNCAmount('cnc_workshop', jobA).allowed, true);
+    assert.equal(canRoleModifyCNCAmount('cnc_manager', jobA).allowed, true);
+    assert.equal(canRoleModifyCNCAmount('cnc_workshop', legacyInvoicedJob).allowed, true);
+    assert.equal(canRoleModifyCNCAmount('cnc_manager', legacyInvoicedJob).allowed, true);
 
-    assert.equal(canRoleModifyCNCAmount('admin', invoicedJob).allowed, true);
-    assert.equal(canRoleModifyCNCAmount('admin', invoicedJob).requiresAudit, true);
-    assert.equal(canRoleModifyCNCAmount('cnc_operator', uninvoicedJob).allowed, false);
-    assert.equal(canRoleModifyBillingFields('cnc_workshop'), false);
-    assert.equal(canRoleModifyBillingFields('admin'), true);
+    assert.equal(canRoleModifyCNCAmount('admin', legacyInvoicedJob).allowed, true);
+    assert.equal(canRoleModifyCNCAmount('cnc_operator', jobA).allowed, false);
 
     assert.equal(canRoleSoftDeleteCNCJob('cnc_workshop'), true);
     assert.equal(canRoleSoftDeleteCNCJob('cnc_operator'), false);
