@@ -23,8 +23,10 @@ import {
 import { db, auth, handleFirestoreError, OperationType } from './firebase';
 import { AppState } from './store';
 import { User, Customer, Order, StatusLog, Material, Payment, CRMCustomer, CRMQuotation, CRMFollowUp, CRMPayment, CRMNote, CRMAttachment, CRMTimelineEvent, AuditLog, normalizeStage, CNCJob, CNCTool, CNCProgramFile } from '../types';
-import { sha256Hex, isOperatorRole } from '../components/cncHelpers';
+import { sha256Hex, isOperatorRole, sanitizeCNCJobForFirestore, buildOperatorCNCJobUpdatePatch } from '../components/cncHelpers';
 import { canMoveModuleRecordToTrash } from '../permissions';
+import { detectMaterialOrderChanges } from '../components/hardwareAccounting';
+import { flagLinkedHardwareJobsForOrderEventTransaction } from './hardwareService';
 import {
   moveToTrash,
   restoreFromTrash,
@@ -641,18 +643,29 @@ export async function saveOrderToFirebase(
     stage: norm,
   });
   try {
+    let existingOrderPrev: Partial<Order> | null = null;
+    if (!options?.isNew) {
+      try {
+        const existingSnap = await getDoc(doc(db, 'orders', order.id));
+        if (existingSnap.exists()) {
+          existingOrderPrev = existingSnap.data() as Partial<Order>;
+        }
+      } catch {
+        // Non-fatal pre-read fallback
+      }
+    }
+
     if (options?.actor && auth.currentUser) {
       let action: RuleBoundActivityAction = options.actionHint || (options.isNew ? 'CREATE' : 'UPDATE');
       let summary = `${action === 'CREATE' ? 'Created' : 'Updated'} order ${order.article_no || order.id}`;
 
       if (!options.isNew && !options.actionHint) {
-        const existingSnap = await getDoc(doc(db, 'orders', order.id));
-        if (!existingSnap.exists()) {
+        if (!existingOrderPrev) {
           action = 'CREATE';
           summary = `Created order ${order.article_no || order.id}`;
         } else {
-          const prev = existingSnap.data();
-          const prevStage = normalizeStage(prev.current_status || prev.stage || prev.current_stage);
+          const prev = existingOrderPrev;
+          const prevStage = normalizeStage(prev.current_status || prev.stage || (prev as { current_stage?: string }).current_stage);
           if (prevStage !== norm) {
             action = 'STAGE_CHANGE';
             summary = `Moved order ${order.article_no || order.id} from ${prevStage} to ${norm}`;
@@ -695,10 +708,22 @@ export async function saveOrderToFirebase(
           },
         }
       );
-      return;
+    } else {
+      await setDoc(doc(db, 'orders', order.id), payload);
     }
 
-    await setDoc(doc(db, 'orders', order.id), payload);
+    if (existingOrderPrev) {
+      const materialChanges = detectMaterialOrderChanges(existingOrderPrev, payload as Partial<Order>);
+      if (materialChanges.length > 0) {
+        await flagLinkedHardwareJobsForOrderEventTransaction({
+          orderId: order.id,
+          reason: `Linked order ${order.article_no || order.id} materially modified (${materialChanges.join(', ')})`,
+          actorId: options?.actor?.id || 'system',
+        }).catch((hwErr) => {
+          console.warn('Non-fatal notice flagging linked hardware jobs after order modification:', hwErr);
+        });
+      }
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
@@ -726,6 +751,14 @@ export async function deleteOrderFromFirebase(orderId: string, actor?: User | nu
 
     // Fallback legacy path when no actor context provided
     await deleteDoc(doc(db, 'orders', trimmedId));
+
+    await flagLinkedHardwareJobsForOrderEventTransaction({
+      orderId: trimmedId,
+      reason: `Linked order ${trimmedId} was deleted`,
+      actorId: actor?.id || 'system',
+    }).catch((hwErr) => {
+      console.warn('Non-fatal notice flagging linked hardware jobs after order deletion:', hwErr);
+    });
 
     try {
       const logsQuery = query(collection(db, 'statusLogs'), where('order_id', '==', trimmedId));
@@ -1410,37 +1443,56 @@ export async function syncResequencedCRMCustomersToFirestore(
 export async function saveCNCJobToFirebase(job: CNCJob, actor?: User | null): Promise<void> {
   const path = `cncJobs/${job.id}`;
   try {
+    const baseSanitized = sanitizeCNCJobForFirestore(job as CNCJob & Record<string, unknown>);
+    const jobRef = doc(db, 'cncJobs', baseSanitized.id);
     if (actor && auth.currentUser) {
-      const existingSnap = await getDoc(doc(db, 'cncJobs', job.id));
+      let existingSnap;
+      try {
+        existingSnap = await getDocFromServer(jobRef);
+      } catch {
+        existingSnap = await getDoc(jobRef);
+      }
       const isNew = !existingSnap.exists();
-      const prevStatus = existingSnap.exists() ? existingSnap.data().status : undefined;
+      const prevData = existingSnap.exists() ? (existingSnap.data() as Record<string, unknown>) : undefined;
+      const payloadToWrite = sanitizeCNCJobForFirestore(job as CNCJob & Record<string, unknown>, {
+        preservedCreatedAt: prevData?.created_at,
+      });
+      const prevStatus = typeof prevData?.status === 'string' ? prevData.status : undefined;
       const action: RuleBoundActivityAction = isNew
         ? 'CREATE'
-        : prevStatus !== job.status
+        : prevStatus !== payloadToWrite.status
           ? 'STATUS_CHANGE'
           : 'UPDATE';
+      const isOperator = isOperatorRole(actor.role);
+      const operatorPatch = !isNew && isOperator
+        ? buildOperatorCNCJobUpdatePatch(payloadToWrite, prevData)
+        : null;
       await commitMutationWithActivity(
         (batch) => {
-          batch.set(doc(db, 'cncJobs', job.id), cleanUndefined(job));
+          if (operatorPatch) {
+            batch.update(jobRef, operatorPatch);
+          } else {
+            batch.set(jobRef, cleanUndefined(payloadToWrite));
+          }
         },
         {
           actor,
           module: 'cnc_workshop',
           action,
           entityType: 'cnc_job',
-          entityId: job.id,
-          entityLabel: job.article_no || job.job_number || job.id,
-          summary: `${isNew ? 'Recorded' : action === 'STATUS_CHANGE' ? `Changed status (${prevStatus} → ${job.status}) on` : 'Updated'} CNC job ${job.job_number || job.id}`,
-          proof: { collection: 'cncJobs', documentId: job.id },
+          entityId: payloadToWrite.id,
+          entityLabel: (payloadToWrite.article_no || payloadToWrite.job_number || payloadToWrite.jobName || payloadToWrite.id).slice(0, 240),
+          summary: `${isNew ? 'Recorded' : action === 'STATUS_CHANGE' ? `Changed status (${prevStatus || 'Unknown'} → ${payloadToWrite.status}) on` : 'Updated'} CNC job ${payloadToWrite.job_number || payloadToWrite.jobName || payloadToWrite.id}`.slice(0, 500),
+          proof: { collection: 'cncJobs', documentId: payloadToWrite.id },
           metadata: {
-            status: job.status,
-            machine_name: job.machine_name,
+            status: payloadToWrite.status,
+            ...(payloadToWrite.machine_name ? { machine_name: payloadToWrite.machine_name } : {}),
           },
         }
       );
       return;
     }
-    await setDoc(doc(db, 'cncJobs', job.id), cleanUndefined(job));
+    await setDoc(jobRef, cleanUndefined(baseSanitized));
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
@@ -1852,3 +1904,8 @@ export async function checkOperatorInviteByEmail(email: string): Promise<Operato
     return null;
   }
 }
+
+
+
+
+

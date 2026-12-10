@@ -51,6 +51,7 @@ import {
   resolveActivityActor,
 } from './activityService';
 import { sha256Hex } from '../components/cncHelpers';
+import { flagLinkedHardwareJobsForOrderEventTransaction } from './hardwareService';
 
 export const TRASH_COLLECTION_MAP: Record<string, string> = {
   'orders:order': 'orders',
@@ -845,6 +846,20 @@ export async function moveToTrash(params: MoveToTrashParams): Promise<MoveToTras
 
   try {
     await batch.commit();
+    if (params.entityType === 'order') {
+      const articleLabel =
+        typeof sourcePayload.article_no === 'string' && sourcePayload.article_no.trim()
+          ? sourcePayload.article_no.trim()
+          : params.originalId;
+      await flagLinkedHardwareJobsForOrderEventTransaction({
+        orderId: params.originalId,
+        reason: `Linked order ${articleLabel} was archived to Recently Deleted Trash`,
+        actorId: actor.userId,
+        firestore,
+      }).catch((hwErr) => {
+        console.warn('Non-fatal notice flagging linked hardware jobs after order Trash archival:', hwErr);
+      });
+    }
     return {
       trashId,
       activityId,

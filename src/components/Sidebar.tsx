@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { User } from '../types';
+import { User, HardwarePermissionsMap } from '../types';
 import { hasPermission, getRoleDisplayName } from '../permissions';
+import { isAdminRole } from './cncHelpers';
+import { hasAnyHardwareViewCapability } from './hardwarePermissions';
 import logoImg from '../assets/images/logo.png';
 import { motion } from 'motion/react';
 import {
@@ -30,6 +32,7 @@ import {
   Sparkles,
   Trees,
   Cpu,
+  Wrench,
 } from 'lucide-react';
 import React from 'react';
 
@@ -39,6 +42,8 @@ interface SidebarProps {
   onTabChange: (tab: string) => void;
   onLogout: () => void;
   notificationsCount?: number;
+  hardwarePermissions?: HardwarePermissionsMap;
+  hardwareIsSuperAdmin?: boolean;
 }
 
 const ALL_NAV_ITEMS = [
@@ -55,6 +60,7 @@ const ALL_NAV_ITEMS = [
   { id: 'settings', label: 'Settings', icon: Settings },
   { id: 'detail_order_form', label: 'Detail Order Form', icon: FileText },
   { id: 'mrp', label: 'Material Planning (MRP)', icon: Boxes },
+  { id: 'hardware', label: 'Hardware Management', icon: Wrench },
   { id: 'my_orders', label: 'My Orders', icon: ClipboardList },
   { id: 'profile', label: 'Profile', icon: Users },
 ];
@@ -65,11 +71,13 @@ export default function Sidebar({
   onTabChange,
   onLogout,
   notificationsCount = 3,
+  hardwarePermissions,
+  hardwareIsSuperAdmin = false,
 }: SidebarProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
   const [confirmLogout, setConfirmLogout] = React.useState(false);
   const [switcherExpanded, setSwitcherExpanded] = React.useState(true);
-  const isAdmin = currentUser.role === 'admin';
+  const isAdmin = isAdminRole(currentUser.role);
 
   // Auto-reset logout confirmation banner after 3.5 seconds
   React.useEffect(() => {
@@ -79,25 +87,31 @@ export default function Sidebar({
     }
   }, [confirmLogout]);
 
-  // Dynamically filter navigation links based on centralized RBAC permissions
+  // Dynamically filter navigation links based on centralized RBAC permissions + independent Hardware capabilities
   const navItems = React.useMemo(() => {
-    // For workers (carpenter, polish_person, qc_staff), show their worker items
+    const canSeeHardware = hardwareIsSuperAdmin || hasAnyHardwareViewCapability(hardwarePermissions);
+    const hardwareNav = ALL_NAV_ITEMS.find((item) => item.id === 'hardware');
+
+    // For workers (carpenter, polish_person, qc_staff), show their worker items (+ Hardware if explicitly granted)
     if (['carpenter', 'polish_person', 'qc_staff'].includes(currentUser.role)) {
-      return ALL_NAV_ITEMS.filter((item) => ['my_orders', 'profile'].includes(item.id));
+      const base = ALL_NAV_ITEMS.filter((item) => ['my_orders', 'profile'].includes(item.id));
+      return canSeeHardware && hardwareNav ? [...base, hardwareNav] : base;
     }
-    // For manager specifically, ensure exact requested order: Orders -> CRM -> Detail Order Form
+    // For manager specifically, preserve exact requested order: Orders -> CRM -> Detail Order Form (+ Hardware if granted)
     if (currentUser.role === 'manager') {
       const managerItemIds = ['orders', 'crm', 'detail_order_form'];
-      return managerItemIds
+      const base = managerItemIds
         .map((id) => ALL_NAV_ITEMS.find((item) => item.id === id))
         .filter((item): item is typeof ALL_NAV_ITEMS[number] => Boolean(item && hasPermission(currentUser.role, item.id)));
+      return canSeeHardware && hardwareNav ? [...base, hardwareNav] : base;
     }
-    // For admin, wood_tab_manager, and others, filter by permission
-    return ALL_NAV_ITEMS.filter((item) => {
-      if (item.id === 'my_orders' || item.id === 'profile') return false;
+    // For admin, wood_tab_manager, and others, filter by permission (+ independent Hardware link if granted)
+    const base = ALL_NAV_ITEMS.filter((item) => {
+      if (item.id === 'my_orders' || item.id === 'profile' || item.id === 'hardware') return false;
       return hasPermission(currentUser.role, item.id);
     });
-  }, [currentUser.role]);
+    return canSeeHardware && hardwareNav ? [...base, hardwareNav] : base;
+  }, [currentUser.role, hardwareIsSuperAdmin, hardwarePermissions]);
 
   const handleLinkClick = (tabId: string) => {
     onTabChange(tabId);
@@ -160,7 +174,7 @@ export default function Sidebar({
             <img 
               src={logoImg} 
               alt="Bhisez Logo" 
-              className="w-40 h-auto block m-0 p-0"
+              className="w-full h-auto block m-0 p-0"
               referrerPolicy="no-referrer"
             />
           </div>

@@ -26,7 +26,7 @@ import {
   Trash2,
   TrendingDown
 } from 'lucide-react';
-import { Order, Customer, StatusLog } from '../types';
+import { Order, Customer, StatusLog, User, HardwarePermissionsMap } from '../types';
 import { db, handleFirestoreError, OperationType } from '../db/firebase';
 import { collection, deleteDoc, doc, setDoc, onSnapshot, writeBatch, DocumentReference } from 'firebase/firestore';
 import {
@@ -38,6 +38,12 @@ import {
   isConfirmedSeededConsumptionLogDoc,
   computeMRPOverviewStats,
 } from './mrpHelpers';
+import {
+  createEmptyHardwarePermissions,
+  hasAnyHardwareCapability,
+  hasAnyHardwareViewCapability,
+} from './hardwarePermissions';
+import HardwareManagementModule from './hardware/HardwareManagementModule';
 
 interface ProjectBOMItem {
   id: string; // links to master item (either wood_ or hw_)
@@ -52,18 +58,10 @@ interface MaterialRequirementPlanningProps {
   orders: Order[];
   customers?: Customer[];
   onOrderUpdate?: (updatedOrder: Order, newLog?: StatusLog) => void;
+  currentUser?: User | null;
+  hardwarePermissions?: HardwarePermissionsMap;
+  hardwareIsSuperAdmin?: boolean;
 }
-
-const EMPTY_HARDWARE_FORM: Omit<HardwareItem, 'id'> = {
-  name: '',
-  category: 'Hinges',
-  available_stock: 0,
-  reserved_stock: 0,
-  unit: 'pcs',
-  low_threshold: 0,
-  unit_cost: 0,
-  supplier: '',
-};
 
 const EMPTY_WOOD_FORM: Omit<WoodItem, 'id'> = {
   name: '',
@@ -78,9 +76,30 @@ const EMPTY_WOOD_FORM: Omit<WoodItem, 'id'> = {
   supplier: '',
 };
 
-export default function MaterialRequirementPlanning({ selectedOrderId, orders, customers = [], onOrderUpdate }: MaterialRequirementPlanningProps) {
+export default function MaterialRequirementPlanning({
+  selectedOrderId,
+  orders,
+  customers = [],
+  onOrderUpdate,
+  currentUser,
+  hardwarePermissions,
+  hardwareIsSuperAdmin = false,
+}: MaterialRequirementPlanningProps) {
   // Navigation tabs: 'dashboard', 'hardware', 'wood'
   const [activeTab, setActiveTab] = useState<'dashboard' | 'hardware' | 'wood'>('dashboard');
+
+  const effectiveHwPerms = hardwarePermissions ?? createEmptyHardwarePermissions();
+  const canReadHardwareMaster =
+    hardwareIsSuperAdmin ||
+    hasAnyHardwareCapability(effectiveHwPerms, ['items.view', 'dashboard.view', 'reports.view']);
+  const canSeeHardwareValuation =
+    hardwareIsSuperAdmin ||
+    hasAnyHardwareCapability(effectiveHwPerms, ['reports.view', 'purchases.view', 'ledger.view']);
+  const canAccessHardwareTab =
+    hardwareIsSuperAdmin || hasAnyHardwareViewCapability(effectiveHwPerms);
+  const canMutateHardwareFromBom =
+    hardwareIsSuperAdmin ||
+    hasAnyHardwareCapability(effectiveHwPerms, ['items.manage', 'issues.create']);
 
   // Master databases loaded from Firestore in real-time
   const [hardwareInventory, setHardwareInventory] = useState<HardwareItem[]>([]);
@@ -101,7 +120,6 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
   const [requisitionOutput, setRequisitionOutput] = useState<{ name: string; type: string; shortage: number; unit: string; cost: number }[]>([]);
 
   // Master creation form states (clean empty/zero defaults — zero demo values)
-  const [newHw, setNewHw] = useState<Omit<HardwareItem, 'id'>>(EMPTY_HARDWARE_FORM);
   const [newWd, setNewWd] = useState<Omit<WoodItem, 'id'>>(EMPTY_WOOD_FORM);
 
   // Real-time sync with Firestore (zero auto-seeding; strips & deletes only confirmed legacy seeded sample docs)
@@ -125,28 +143,33 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
       }
     };
 
-    const unsubHardware = onSnapshot(
-      collection(db, 'mrp_hardware'),
-      (snapshot) => {
-        const seededRefs: DocumentReference[] = [];
-        const items: HardwareItem[] = [];
-        snapshot.docs.forEach((docSnap) => {
-          const data = { ...(docSnap.data() as HardwareItem), id: docSnap.id };
-          if (isConfirmedSeededHardwareDoc(docSnap.id, data)) {
-            seededRefs.push(docSnap.ref);
-          } else {
-            items.push(data);
+    let unsubHardware: (() => void) | null = null;
+    if (canReadHardwareMaster) {
+      unsubHardware = onSnapshot(
+        collection(db, 'mrp_hardware'),
+        (snapshot) => {
+          const seededRefs: DocumentReference[] = [];
+          const items: HardwareItem[] = [];
+          snapshot.docs.forEach((docSnap) => {
+            const data = { ...(docSnap.data() as HardwareItem), id: docSnap.id };
+            if (isConfirmedSeededHardwareDoc(docSnap.id, data)) {
+              seededRefs.push(docSnap.ref);
+            } else {
+              items.push(data);
+            }
+          });
+          setHardwareInventory(items);
+          if (seededRefs.length > 0) {
+            void purgeSeededDocs(seededRefs, 'mrp_hardware');
           }
-        });
-        setHardwareInventory(items);
-        if (seededRefs.length > 0) {
-          void purgeSeededDocs(seededRefs, 'mrp_hardware');
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, 'mrp_hardware');
         }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, 'mrp_hardware');
-      }
-    );
+      );
+    } else {
+      setHardwareInventory([]);
+    }
 
     const unsubWood = onSnapshot(
       collection(db, 'mrp_wood'),
@@ -196,11 +219,17 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
     );
 
     return () => {
-      unsubHardware();
+      unsubHardware?.();
       unsubWood();
       unsubLogs();
     };
-  }, []);
+  }, [canReadHardwareMaster]);
+
+  useEffect(() => {
+    if (activeTab === 'hardware' && !canAccessHardwareTab) {
+      setActiveTab('dashboard');
+    }
+  }, [activeTab, canAccessHardwareTab]);
 
   // Sync external order selection
   useEffect(() => {
@@ -334,6 +363,8 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
 
     const batch = writeBatch(db);
 
+    let skippedHardwareWrites = 0;
+
     selectedProjectBOM.forEach(bom => {
       if (bom.type === 'wood') {
         const item = woodInventory.find(w => w.name.toLowerCase() === bom.name.toLowerCase());
@@ -351,10 +382,9 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
           batch.set(doc(db, 'mrp_wood', item.id), { ...item, available_stock: Number(deductedVal.toFixed(1)) });
           batch.set(doc(db, 'mrp_consumption_logs', logId), logData);
         }
-      } else {
+      } else if (canMutateHardwareFromBom) {
         const item = hardwareInventory.find(h => h.name.toLowerCase() === bom.name.toLowerCase());
         if (item) {
-          const deductedVal = Math.max(0, item.available_stock - bom.required_qty);
           const logId = `c_log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
           const logData = {
             id: logId,
@@ -367,11 +397,18 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
           batch.set(doc(db, 'mrp_hardware', item.id), { ...item, available_stock: Math.max(0, item.available_stock - bom.required_qty) });
           batch.set(doc(db, 'mrp_consumption_logs', logId), logData);
         }
+      } else {
+        skippedHardwareWrites += 1;
       }
     });
 
     try {
       await batch.commit();
+      if (skippedHardwareWrites > 0) {
+        setStatusFeedback(
+          `Wood stock & consumption logs updated. ${skippedHardwareWrites} hardware BOM line(s) skipped (Hardware issue/manage capability not granted).`
+        );
+      }
 
       // Update Stage status safely
       if (activeProject && onOrderUpdate) {
@@ -385,9 +422,9 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
           id: `log_mrp_${Date.now()}`,
           order_id: activeProject.id,
           stage: 'Making Started',
-          changed_by: 'system',
-          changed_by_name: 'MRP Automated System',
-          changed_by_role: 'admin',
+          changed_by: currentUser?.id || 'system',
+          changed_by_name: currentUser?.name || 'MRP Automated System',
+          changed_by_role: currentUser?.role || 'admin',
           timestamp: new Date().toISOString(),
           note: 'Automatic MRP Stock Deduction executed successfully. Wood cutting and accessories issued.'
         });
@@ -402,6 +439,7 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
   // STOCK RESERVATION
   const handleReserveProjectStock = async () => {
     const batch = writeBatch(db);
+    let skippedHardwareWrites = 0;
 
     selectedProjectBOM.forEach(bom => {
       if (bom.type === 'wood') {
@@ -410,17 +448,24 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
           const potentialReserve = Math.min(item.available_stock, item.reserved_stock + bom.required_qty);
           batch.set(doc(db, 'mrp_wood', item.id), { ...item, reserved_stock: Number(potentialReserve.toFixed(1)) });
         }
-      } else {
+      } else if (canMutateHardwareFromBom) {
         const item = hardwareInventory.find(h => h.name.toLowerCase() === bom.name.toLowerCase());
         if (item) {
           const potentialReserve = Math.min(item.available_stock, item.reserved_stock + bom.required_qty);
           batch.set(doc(db, 'mrp_hardware', item.id), { ...item, reserved_stock: potentialReserve });
         }
+      } else {
+        skippedHardwareWrites += 1;
       }
     });
 
     try {
       await batch.commit();
+      if (skippedHardwareWrites > 0) {
+        setStatusFeedback(
+          `Wood stock reserved. ${skippedHardwareWrites} hardware line(s) skipped (Hardware stock capability not granted).`
+        );
+      }
       alert(`🔐 MATERIALS RESERVATION COMPLETE!\nWe have successfully reserved in-stock materials exclusively for Project Room allocation. This protects items against other active walk-in orders.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'mrp_reservation');
@@ -461,26 +506,6 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
   };
 
   // Master lists item handlers
-  const handleAddMasterHardware = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newHw.name.trim()) return;
-
-    const added: HardwareItem = {
-      ...newHw,
-      name: newHw.name.trim(),
-      supplier: newHw.supplier.trim(),
-      id: `hw_custom_${Date.now()}`
-    };
-
-    try {
-      await setDoc(doc(db, 'mrp_hardware', added.id), added);
-      setNewHw(EMPTY_HARDWARE_FORM);
-      setStatusFeedback(`Added "${added.name}" to Hardware Master.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `mrp_hardware/${added.id}`);
-    }
-  };
-
   const handleAddMasterWood = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newWd.name.trim()) return;
@@ -500,33 +525,6 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
       setStatusFeedback(`Added "${added.name}" to Wood & Boards Master.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `mrp_wood/${added.id}`);
-    }
-  };
-
-  const handleUpdateHardwareStock = async (item: HardwareItem, nextStock: number) => {
-    const val = Math.max(0, Number.isFinite(nextStock) ? nextStock : 0);
-    setHardwareInventory((current) =>
-      current.map((x) => (x.id === item.id ? { ...x, available_stock: val } : x))
-    );
-    try {
-      await setDoc(
-        doc(db, 'mrp_hardware', item.id),
-        { ...item, available_stock: val },
-        { merge: true }
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `mrp_hardware/${item.id}`);
-    }
-  };
-
-  const handleDeleteHardwareItem = async (item: HardwareItem) => {
-    if (!confirm(`Remove ${item.name} from Master Hardware?`)) return;
-    setHardwareInventory((prev) => prev.filter((x) => x.id !== item.id));
-    try {
-      await deleteDoc(doc(db, 'mrp_hardware', item.id));
-      setStatusFeedback(`Removed "${item.name}" from Hardware Master.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `mrp_hardware/${item.id}`);
     }
   };
 
@@ -609,15 +607,17 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
           >
             📊 Overview
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('hardware')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all ${
-              activeTab === 'hardware' ? 'bg-[#593622] text-white shadow-xs' : 'text-stone-500 hover:text-stone-850'
-            }`}
-          >
-            ⚙️ Hardware Master
-          </button>
+          {canAccessHardwareTab && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('hardware')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all ${
+                activeTab === 'hardware' ? 'bg-[#593622] text-white shadow-xs' : 'text-stone-500 hover:text-stone-850'
+              }`}
+            >
+              ⚙️ Hardware Master
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setActiveTab('wood')}
@@ -648,19 +648,25 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
         <div className="space-y-6">
           
           {/* TOP COUNTERS GRID */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className={`grid grid-cols-1 sm:grid-cols-2 ${canReadHardwareMaster ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-4`}>
             
-            {/* Total Hardware Stock count */}
-            <div className="bg-white p-4 rounded-xl border border-stone-200/80 shadow-2xs flex items-center justify-between">
-              <div>
-                <span className="text-[10px] uppercase font-bold tracking-wider text-stone-400 block">Total Hardware Units</span>
-                <strong className="text-2xl font-black text-stone-900 block mt-1">{totalHwStockCount} <span className="text-xs font-normal text-stone-500">pcs/sets</span></strong>
-                <span className="text-[10px] text-stone-500 font-sans block mt-0.5">Asset Value: ₹{hwInventoryValue.toLocaleString('en-IN')}</span>
+            {/* Total Hardware Stock count (only shown when Hardware view is granted) */}
+            {canReadHardwareMaster && (
+              <div className="bg-white p-4 rounded-xl border border-stone-200/80 shadow-2xs flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] uppercase font-bold tracking-wider text-stone-400 block">Total Hardware Units</span>
+                  <strong className="text-2xl font-black text-stone-900 block mt-1">{totalHwStockCount} <span className="text-xs font-normal text-stone-500">pcs/sets</span></strong>
+                  <span className="text-[10px] text-stone-500 font-sans block mt-0.5">
+                    {canSeeHardwareValuation
+                      ? `Asset Value: ₹${hwInventoryValue.toLocaleString('en-IN')}`
+                      : 'Asset valuation restricted'}
+                  </span>
+                </div>
+                <div className="p-3 bg-amber-50 rounded-xl text-amber-900 border border-amber-200">
+                  <Wrench size={18} />
+                </div>
               </div>
-              <div className="p-3 bg-amber-50 rounded-xl text-amber-900 border border-amber-200">
-                <Wrench size={18} />
-              </div>
-            </div>
+            )}
 
             {/* Total Wood Stock count */}
             <div className="bg-white p-4 rounded-xl border border-stone-200/80 shadow-2xs flex items-center justify-between">
@@ -678,12 +684,14 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
             <div className="bg-white p-4 rounded-xl border border-stone-200/80 shadow-2xs flex items-center justify-between">
               <div>
                 <span className="text-[10px] uppercase font-bold tracking-wider text-stone-400 block">Low-Stock Warnings</span>
-                <strong className={`text-2xl font-black block mt-1 ${totalAlertCount > 0 ? 'text-red-700 font-black animate-pulse' : 'text-[#593622]'}`}>
-                  {totalAlertCount} <span className="text-xs font-normal text-stone-450">Alerts active</span>
+                <strong className={`text-2xl font-black block mt-1 ${(canReadHardwareMaster ? totalAlertCount : woodLowCount) > 0 ? 'text-red-700 font-black animate-pulse' : 'text-[#593622]'}`}>
+                  {canReadHardwareMaster ? totalAlertCount : woodLowCount} <span className="text-xs font-normal text-stone-450">Alerts active</span>
                 </strong>
-                <span className="text-[10px] text-red-650 font-bold block mt-0.5">{hwLowCount} HW &bull; {woodLowCount} Wood Rows</span>
+                <span className="text-[10px] text-red-650 font-bold block mt-0.5">
+                  {canReadHardwareMaster ? `${hwLowCount} HW • ${woodLowCount} Wood Rows` : `${woodLowCount} Wood Rows`}
+                </span>
               </div>
-              <div className={`p-3 rounded-xl border ${totalAlertCount > 0 ? 'bg-red-50 text-red-800 border-red-200' : 'bg-stone-50 text-stone-400'}`}>
+              <div className={`p-3 rounded-xl border ${(canReadHardwareMaster ? totalAlertCount : woodLowCount) > 0 ? 'bg-red-50 text-red-800 border-red-200' : 'bg-stone-50 text-stone-400'}`}>
                 <AlertCircle size={18} />
               </div>
             </div>
@@ -691,9 +699,15 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
             {/* General valuation */}
             <div className="bg-white p-4 rounded-xl border border-stone-200/80 shadow-2xs flex items-center justify-between">
               <div>
-                <span className="text-[10px] uppercase font-bold tracking-wider text-stone-400 block">Total Inventory Value</span>
-                <strong className="text-2xl font-black text-[#69422a] block mt-1">₹{totalValue.toLocaleString('en-IN')}</strong>
-                <span className="text-[10px] text-[#593622]/70 font-semibold block mt-0.5">Overall Material Valuation</span>
+                <span className="text-[10px] uppercase font-bold tracking-wider text-stone-400 block">
+                  {canReadHardwareMaster && canSeeHardwareValuation ? 'Total Inventory Value' : 'Wood & Boards Value'}
+                </span>
+                <strong className="text-2xl font-black text-[#69422a] block mt-1">
+                  ₹{(canReadHardwareMaster && canSeeHardwareValuation ? totalValue : woodInventoryValue).toLocaleString('en-IN')}
+                </strong>
+                <span className="text-[10px] text-[#593622]/70 font-semibold block mt-0.5">
+                  {canReadHardwareMaster && canSeeHardwareValuation ? 'Overall Material Valuation' : 'Wood & Panels Valuation'}
+                </span>
               </div>
               <div className="p-3 bg-[#593622]/10 rounded-xl text-[#593622] border border-[#593622]/20">
                 <DollarSign size={18} />
@@ -822,192 +836,16 @@ export default function MaterialRequirementPlanning({ selectedOrderId, orders, c
         </div>
       )}
 
-      {/* TAB 2: HARDWARE MASTER INVENTORY */}
-      {activeTab === 'hardware' && (
-        <div className="space-y-6 animate-fade-in">
-          
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div>
-              <h3 className="text-sm font-bold uppercase text-[#593622]">🛠️ Master Hardware Inventory Database</h3>
-              <p className="text-[11px] text-stone-400 mt-0.5">Add, edit, or adjust safety thresholds of accessories</p>
-            </div>
-          </div>
-
-          <div className="bg-white border rounded-2xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="bg-stone-50 border-b text-stone-500 font-bold uppercase text-[9px] tracking-wider select-none">
-                    <th className="py-2.5 px-4">Item Name / Specification</th>
-                    <th className="py-2.5 px-3">Category</th>
-                    <th className="py-2.5 px-3 text-center">Available Stock</th>
-                    <th className="py-2.5 px-3 text-center">Reserved Stock</th>
-                    <th className="py-2.5 px-3 text-right">Unit Rate</th>
-                    <th className="py-2.5 px-4 text-center">Supplier</th>
-                    <th className="py-2.5 px-3 text-center">Status</th>
-                    <th className="py-2.5 px-3 text-center">Delete</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-150 font-semibold text-stone-800">
-                  {hardwareInventory.map(item => {
-                    const isLow = item.available_stock <= item.low_threshold;
-                    return (
-                      <tr key={item.id} className="hover:bg-amber-50/5">
-                        <td className="py-2.5 px-4 text-stone-900 font-black text-xs">{item.name}</td>
-                        <td className="py-2.5 px-3 whitespace-nowrap">
-                          <span className="px-2 py-0.5 bg-stone-100 rounded text-stone-600 text-[10px] uppercase font-bold">{item.category}</span>
-                        </td>
-                        <td className="py-2.5 px-3 text-center">
-                          <input
-                            type="number"
-                            value={item.available_stock}
-                            onChange={(e) => {
-                              void handleUpdateHardwareStock(item, Number(e.target.value));
-                            }}
-                            className="w-16 bg-stone-50 border p-1 rounded font-mono font-bold text-[#593622] text-center"
-                          />
-                          <span className="text-[10px] text-stone-400 font-sans block mt-0.5">{item.unit}</span>
-                        </td>
-                        <td className="py-2.5 px-3 text-center font-mono text-stone-500">{item.reserved_stock} {item.unit}</td>
-                        <td className="py-2.5 px-3 text-right font-mono text-stone-900">₹{item.unit_cost}</td>
-                        <td className="py-2.5 px-4 text-stone-500 font-normal">{item.supplier || '—'}</td>
-                        <td className="py-2.5 px-3 text-center">
-                          {isLow ? (
-                            <span className="px-2 py-0.5 bg-red-50 text-red-800 border border-red-200 rounded-full text-[10px] font-black tracking-wide shrink-0 animate-pulse">
-                              ⚠️ LOW STOCK
-                            </span>
-                          ) : (
-                            <span className="px-2 py-0.5 bg-emerald-50 text-emerald-800 border border-emerald-250 rounded-full text-[10px] font-black tracking-wide shrink-0">
-                              ✓ ADEQUATE
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-center">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void handleDeleteHardwareItem(item);
-                            }}
-                            className="p-1 text-stone-400 hover:text-red-700 transition cursor-pointer"
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {hardwareInventory.length === 0 && (
-                    <tr>
-                      <td colSpan={8} className="py-10 px-4 text-center text-stone-400 italic text-xs font-sans font-normal">
-                        No hardware inventory records found. Add your first hardware item using the form below.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* MASTER HARDWARE CREATION FORM */}
-          <form onSubmit={handleAddMasterHardware} className="bg-white border rounded-2xl p-5 space-y-4 shadow-3xs">
-            <h4 className="text-xs font-black uppercase text-[#593622] tracking-wider flex items-center gap-1">
-              <Plus size={14} /> Insert New Hardware Master Item
-            </h4>
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs">
-              <div>
-                <label className="block text-[10px] font-bold text-stone-400 uppercase mb-1">Hardware Item Name</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. Telescopic slides 20 inch"
-                  value={newHw.name}
-                  onChange={(e) => setNewHw({ ...newHw, name: e.target.value })}
-                  className="w-full bg-stone-50 border p-2 rounded-lg font-semibold text-stone-900 focus:outline-none focus:ring-1 focus:ring-amber-500"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold text-stone-400 uppercase mb-1">Category</label>
-                <select
-                  value={newHw.category}
-                  onChange={(e: any) => setNewHw({ ...newHw, category: e.target.value })}
-                  className="w-full bg-stone-50 border p-2 rounded-lg text-stone-900 font-bold focus:outline-none"
-                >
-                  <option value="Hinges">Hinges</option>
-                  <option value="Handles">Handles</option>
-                  <option value="Drawer Channels">Drawer Channels</option>
-                  <option value="Screws">Screws</option>
-                  <option value="Locks">Locks</option>
-                  <option value="Brackets">Brackets</option>
-                  <option value="Fasteners">Fasteners</option>
-                  <option value="Glass Fittings">Glass Fittings</option>
-                  <option value="Other Accessories">Other Accessories</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold text-stone-400 uppercase mb-1">Starting Stock Qty</label>
-                <input
-                  type="number"
-                  required
-                  value={newHw.available_stock}
-                  onChange={(e) => setNewHw({ ...newHw, available_stock: Math.max(0, Number(e.target.value)) })}
-                  className="w-full bg-stone-50 border p-2 rounded-lg focus:outline-none focus:ring-1 focus:ring-amber-500 text-stone-900 font-bold"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold text-stone-400 uppercase mb-1">Hardware Unit</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. pcs, sets, boxes"
-                  value={newHw.unit}
-                  onChange={(e) => setNewHw({ ...newHw, unit: e.target.value })}
-                  className="w-full bg-stone-50 border p-2 rounded-lg text-stone-900 font-semibold"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs pt-1">
-              <div>
-                <label className="block text-[10px] font-bold text-stone-400 uppercase mb-1">Alert Threshold Limit</label>
-                <input
-                  type="number"
-                  required
-                  value={newHw.low_threshold}
-                  onChange={(e) => setNewHw({ ...newHw, low_threshold: Math.max(0, Number(e.target.value)) })}
-                  className="w-full bg-stone-50 border p-2 rounded-lg text-stone-900 font-semibold"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold text-stone-400 uppercase mb-1">Estimated Unit Rate (₹)</label>
-                <input
-                  type="number"
-                  required
-                  value={newHw.unit_cost}
-                  onChange={(e) => setNewHw({ ...newHw, unit_cost: Math.max(0, Number(e.target.value)) })}
-                  className="w-full bg-stone-50 border p-2 rounded-lg font-bold text-stone-900"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold text-stone-400 uppercase mb-1">Registered Supplier</label>
-                <input
-                  type="text"
-                  placeholder="Enter supplier name"
-                  value={newHw.supplier}
-                  onChange={(e) => setNewHw({ ...newHw, supplier: e.target.value })}
-                  className="w-full bg-stone-50 border p-2 rounded-lg text-stone-900"
-                />
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              className="px-4 py-2 bg-[#593622] hover:bg-[#402414] text-white rounded-xl text-xs font-black uppercase tracking-wider transition"
-            >
-              Add Item to master list
-            </button>
-          </form>
-
-        </div>
+      {/* TAB 2: HARDWARE MANAGEMENT MODULE */}
+      {activeTab === 'hardware' && canAccessHardwareTab && (
+        <HardwareManagementModule
+          orders={orders}
+          customers={customers}
+          selectedOrderId={selectedOrderId}
+          currentUser={currentUser}
+          permissions={effectiveHwPerms}
+          isSuperAdmin={hardwareIsSuperAdmin}
+        />
       )}
 
       {/* TAB 3: WOOD & BOARDS MASTER INVENTORY */}

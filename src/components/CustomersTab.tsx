@@ -5,10 +5,15 @@
 
 import React from 'react';
 import { motion } from 'motion/react';
-import { Customer, Order, Payment, User, CRMCustomer } from '../types';
+import { Customer, Order, Payment, User, CRMCustomer, CRMPayment, CRMQuotation } from '../types';
 import { Search, Phone, MapPin, MessageSquare, CreditCard, CheckCircle, Clock, AlertTriangle, ChevronRight, User as UserIcon, Calendar, ArrowUpRight, Trash2, UserPlus, Plus, X, Building2, Mail, FileText, CheckCircle2 } from 'lucide-react';
 import { formatToDDMMYYYY } from '../utils';
 import { generateUUID } from '../db/store';
+import {
+  findLinkedQuotationsForOrder,
+  getQuotationBreakdown,
+  resolveOrderFinancialSummary,
+} from './orderQuotationHelpers';
 
 interface CustomersTabProps {
   customers: Customer[];
@@ -17,7 +22,8 @@ interface CustomersTabProps {
   users: User[];
   onViewOrder: (orderId: string) => void;
   initialSelectedCustomerId?: string | null;
-  crmQuotations?: any[];
+  crmQuotations?: CRMQuotation[];
+  crmPayments?: CRMPayment[];
   onDeleteCustomer: (customerId: string) => void;
   onSaveCustomer?: (newCustomer: Customer, newCrmCustomer?: CRMCustomer) => void;
   currentUser?: User | null;
@@ -32,6 +38,7 @@ export default function CustomersTab({
   onViewOrder,
   initialSelectedCustomerId = null,
   crmQuotations = [],
+  crmPayments = [],
   onDeleteCustomer,
   onSaveCustomer,
   currentUser,
@@ -95,30 +102,31 @@ export default function CustomersTab({
     let tOutstanding = 0;
 
     if (activeCustomer) {
-      // 1. Process all orders for this customer
+      // 1. Process all orders for this customer using the single-source-of-truth resolver
       customerOrders.forEach((ord) => {
-        const orderPayment = payments.find((p) => p.order_id === ord.id);
-        
-        let ordInvoiced = 0;
-        let ordPaid = 0;
-        let ordOutstanding = 0;
+        const fin = resolveOrderFinancialSummary({
+          order: ord,
+          allOrders: orders,
+          crmQuotations,
+          payments,
+          crmPayments,
+        });
 
-        if (orderPayment && orderPayment.total_amount > 0) {
-          ordInvoiced = orderPayment.total_amount;
-          ordPaid = orderPayment.advance_paid;
-          ordOutstanding = orderPayment.balance_due;
-        } else if (ord.total_amount !== undefined && ord.total_amount !== null) {
-          ordInvoiced = ord.total_amount;
-          ordPaid = ord.advance_paid || 0;
-          ordOutstanding = Math.max(0, ordInvoiced - ordPaid);
-        } else {
-          // Fallback to the default Summary of Accounts & Totals formula in DetailOrderFormTab
+        let ordInvoiced = fin.totalAmount;
+        let ordPaid = fin.advancePaid;
+        let ordOutstanding = fin.balanceDue;
+
+        if (
+          !fin.isInvoicedQuotation &&
+          fin.source === 'order_record' &&
+          (ord.total_amount === undefined || ord.total_amount === null)
+        ) {
+          // Fallback to legacy default DetailOrderForm formula only when no quotation/payment/order total exists
           const qty = ord.no_of_units || 1;
           const finalRate = 15000;
           const packing = 1200;
           const transportation = 1800;
-          ordInvoiced = (finalRate * qty) + packing + transportation;
-          ordPaid = orderPayment ? orderPayment.advance_paid : 0;
+          ordInvoiced = finalRate * qty + packing + transportation;
           ordOutstanding = Math.max(0, ordInvoiced - ordPaid);
         }
 
@@ -127,33 +135,34 @@ export default function CustomersTab({
         tOutstanding += ordOutstanding;
       });
 
-      // 2. Process any approved quotations for this customer that haven't been converted to active orders yet
+      // 2. Process any approved/invoiced quotations for this customer not yet linked to active orders
       if (crmQuotations && crmQuotations.length > 0) {
         const approvedQuotes = crmQuotations.filter(
-          (q) => q.customer_id === activeCustomer.id && (q.status === 'Approved' || q.status === 'INVOICED' || q.status === 'Invoiced')
+          (q) =>
+            q.customer_id === activeCustomer.id &&
+            (q.status === 'Approved' || q.status === 'INVOICED' || q.status === 'Invoiced')
         );
 
         approvedQuotes.forEach((quote) => {
           const isAlreadyOrder = customerOrders.some(
-            (o) => o.id === quote.id || (o.internal_notes && o.internal_notes.includes(quote.id))
+            (o) =>
+              findLinkedQuotationsForOrder(o, [quote], orders).length > 0 ||
+              o.id === quote.id ||
+              (o.internal_notes && o.internal_notes.includes(quote.id))
           );
 
           if (!isAlreadyOrder) {
-            const firstItem = quote.items?.[0];
-            let qInvoiced = 0;
-            if (firstItem) {
-              const uPrice = firstItem.unitPrice || 0;
-              const qQty = firstItem.quantity || 1;
-              const qDiscountPercent = firstItem.discount || 0;
-              const qDiscount = Math.round((uPrice * (qDiscountPercent / 100)) * qQty);
-              const qFinalRate = Math.max(0, uPrice - qDiscount);
-              qInvoiced = qFinalRate * qQty;
-            } else {
-              qInvoiced = quote.totalAmount || 0;
-            }
+            const breakdown = getQuotationBreakdown(quote);
+            const qInvoiced = breakdown.grandTotal;
+            const crmPaySum = (crmPayments || [])
+              .filter((cp) => cp && (cp.id === `pay_${quote.id}` || cp.order_id === quote.id))
+              .reduce((s, cp) => s + Math.max(0, Number(cp.advance_paid) || 0), 0);
+            const qPaid = Math.max(breakdown.receivedAmount, crmPaySum);
+            const qDue = Math.max(0, qInvoiced - qPaid);
 
             tInvoiced += qInvoiced;
-            tOutstanding += qInvoiced;
+            tPaid += qPaid;
+            tOutstanding += qDue;
           }
         });
       }
@@ -164,7 +173,7 @@ export default function CustomersTab({
       totalPaid: tPaid,
       outstandingDue: tOutstanding,
     };
-  }, [activeCustomer, customerOrders, payments, crmQuotations]);
+  }, [activeCustomer, customerOrders, orders, payments, crmQuotations, crmPayments]);
 
   const handleAddCustomerSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -503,6 +512,21 @@ export default function CustomersTab({
                       {customerPayments.length > 0 ? (
                         customerPayments.map((p) => {
                           const orderRef = customerOrders.find((ord) => ord.id === p.order_id);
+                          const orderFin = orderRef
+                            ? resolveOrderFinancialSummary({
+                                order: orderRef,
+                                allOrders: orders,
+                                crmQuotations,
+                                payments,
+                                crmPayments,
+                              })
+                            : null;
+                          const displayTotalContract = orderFin?.isInvoicedQuotation
+                            ? orderFin.totalAmount
+                            : p.total_amount;
+                          const displayBalanceDue = orderFin?.isInvoicedQuotation
+                            ? orderFin.balanceDue
+                            : p.balance_due;
                           return (
                             <tr key={p.id} className="hover:bg-stone-50/50 transition">
                               <td className="py-3 font-mono font-semibold">{p.payment_date}</td>
@@ -518,9 +542,9 @@ export default function CustomersTab({
                                   '—'
                                 )}
                               </td>
-                              <td className="py-3 font-mono text-stone-900">₹ {p.total_amount.toLocaleString('en-IN')}</td>
+                              <td className="py-3 font-mono text-stone-900">₹ {displayTotalContract.toLocaleString('en-IN')}</td>
                               <td className="py-3 font-mono text-emerald-600 font-bold">₹ {p.advance_paid.toLocaleString('en-IN')}</td>
-                              <td className="py-3 font-mono font-bold text-rose-600">₹ {p.balance_due.toLocaleString('en-IN')}</td>
+                              <td className="py-3 font-mono font-bold text-rose-600">₹ {displayBalanceDue.toLocaleString('en-IN')}</td>
                               <td className="py-3 capitalize">
                                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
                                   p.payment_mode === 'cash'

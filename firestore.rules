@@ -27,7 +27,7 @@ service cloud.firestore {
       return isSignedIn()
         && request.auth.token.email != null
         && request.auth.token.email_verified == true
-        && request.auth.token.email == 'luceecode@gmail.com';
+        && request.auth.token.email.lower() == 'luceecode@gmail.com';
     }
 
     function hasAuthMap() {
@@ -199,7 +199,7 @@ service cloud.firestore {
           'Profile Cutting', 'Moulding', 'Surfacing', 'Other'
         ]
         && data.status in ['Pending', 'Queued', 'In Progress', 'Completed', 'Rework']
-        && data.created_at is string && data.created_at.size() <= 64
+        && ((data.created_at is string && data.created_at.size() <= 64) || data.created_at is timestamp)
         && (!data.keys().hasAny(['customer_name']) || (data.customer_name is string && data.customer_name.size() <= 160))
         && (!data.keys().hasAny(['jobName']) || (data.jobName is string && data.jobName.size() <= 160))
         && (!data.keys().hasAny(['machine_name']) || (data.machine_name is string && data.machine_name.size() >= 1 && data.machine_name.size() <= 60))
@@ -751,8 +751,9 @@ service cloud.firestore {
         );
       allow update: if isValidId(jobId)
         && isValidCncJob(incoming())
-        && incoming().id == existing().id
-        && incoming().created_at == existing().created_at
+        && incoming().id == jobId
+        && (!('id' in existing()) || incoming().id == existing().id)
+        && (!('created_at' in existing()) || !(existing().created_at is string) || incoming().created_at == existing().created_at)
         && (
           isAdmin()
           || (
@@ -767,13 +768,14 @@ service cloud.firestore {
               && existing().billing_status in ['invoiced', 'partially_paid', 'paid']
               && incoming().diff(existing()).affectedKeys().hasAny(['amount'])
             )
-            && !(existing().status == 'Completed' && incoming().status != 'Completed')
+            && !(existing().get('status', '') == 'Completed' && incoming().status != 'Completed')
           )
           || (
             isActiveOperator()
+            && ('operator_id' in existing())
             && existing().operator_id == staffUserId()
             && incoming().operator_id == staffUserId()
-            && !(existing().status == 'Completed' && incoming().status != 'Completed')
+            && !(existing().get('status', '') == 'Completed' && incoming().status != 'Completed')
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'job_date', 'article_no', 'job_number', 'customer_name', 'jobName', 'job_type', 'machine_name',
               'tool_id', 'tool_name', 'material',

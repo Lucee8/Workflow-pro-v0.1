@@ -22,6 +22,25 @@ export interface HardwareItem {
   low_threshold: number;
   unit_cost: number;
   supplier: string;
+  // Additive Stage 2 Hardware V2 optional compatibility fields
+  item_code?: string;
+  item_code_normalized?: string;
+  brand?: string;
+  avg_unit_cost?: number;
+  stock_value?: number;
+  latest_unit_cost?: number;
+  previous_purchase_rate?: number | null;
+  first_purchase_rate?: number | null;
+  purchase_count?: number;
+  opening_qty?: number;
+  purchased_qty?: number;
+  issued_qty?: number;
+  returned_qty?: number;
+  adjusted_qty?: number;
+  ledger_sequence?: number;
+  last_ledger_tx_id?: string;
+  ledger_migrated?: boolean;
+  is_archived?: boolean;
 }
 
 export interface WoodItem {

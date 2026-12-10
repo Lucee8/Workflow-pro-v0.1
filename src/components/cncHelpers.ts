@@ -844,3 +844,390 @@
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
   }
+
+  export const CNC_ALLOWED_JOB_TYPES = [
+    'Cutting',
+    'Carving',
+    'Turning',
+    'Pillar',
+    'Jali Cutting',
+    '3D Relief',
+    'Grooving',
+    'Engraving',
+    'Profile Cutting',
+    'Moulding',
+    'Surfacing',
+    'Other',
+  ] as const;
+
+  export const CNC_ALLOWED_STATUSES = [
+    'Pending',
+    'Queued',
+    'In Progress',
+    'Completed',
+    'Rework',
+  ] as const;
+
+  export const CNC_ALLOWED_BILLING_STATUSES = [
+    'uninvoiced',
+    'invoiced',
+    'partially_paid',
+    'paid',
+  ] as const;
+
+  export const CNC_JOB_ALLOWED_FIRESTORE_KEYS = [
+    'id', 'order_id', 'article_no', 'customer_name', 'jobName', 'job_number', 'job_date',
+    'completion_date', 'billing_status', 'billing_date', 'invoiced_amount', 'invoice_ref',
+    'invoiced_at', 'invoiced_by', 'paid_amount', 'payment_transactions',
+    'status_correction_reason', 'status_corrected_by', 'status_corrected_at',
+    'date_review_status', 'is_deleted', 'deleted_at',
+    'product_name', 'material', 'dimensions', 'job_type', 'machine_name',
+    'tool_id', 'tool_name', 'run_time_minutes', 'design_time_minutes',
+    'design_time_value', 'design_time_unit', 'completion_time_minutes',
+    'completion_time_value', 'completion_time_unit',
+    'start_time', 'stop_time', 'machine_running_time', 'is_overnight', 'time_sessions',
+    'operator_id', 'operator_name', 'amount', 'status', 'notes',
+    'design_file', 'fileName', 'fileUrl', 'storagePath', 'fileSize', 'uploadedAt',
+    'design_file_url', 'design_file_name', 'design_file_size', 'design_file_uploaded_at',
+    'program_files_count', 'image_url', 'completed_at', 'created_at', 'created_by', 'updated_at',
+  ] as const;
+
+  export const CNC_OPERATOR_EDITABLE_KEYS = [
+    'job_date', 'article_no', 'job_number', 'customer_name', 'jobName', 'job_type', 'machine_name',
+    'tool_id', 'tool_name', 'material',
+    'design_time_minutes', 'design_time_value', 'design_time_unit',
+    'completion_time_minutes', 'completion_time_value', 'completion_time_unit',
+    'run_time_minutes', 'start_time', 'stop_time', 'machine_running_time', 'is_overnight', 'time_sessions',
+    'status', 'notes', 'fileName', 'fileUrl', 'storagePath', 'fileSize', 'uploadedAt',
+    'program_files_count', 'design_file', 'design_file_url', 'design_file_name',
+    'design_file_size', 'design_file_uploaded_at', 'completed_at', 'completion_date', 'updated_at',
+  ] as const;
+
+  const CNC_JOB_ALLOWED_KEY_SET: ReadonlySet<string> = new Set(CNC_JOB_ALLOWED_FIRESTORE_KEYS);
+
+  function stripNullsAndUndefinedDeep<T>(value: T): T {
+    if (Array.isArray(value)) {
+      return value
+        .filter((item) => item !== undefined && item !== null)
+        .map((item) => stripNullsAndUndefinedDeep(item)) as unknown as T;
+    }
+    if (value && typeof value === 'object' && !(value instanceof Date)) {
+      const maybeTimestamp = value as { toDate?: () => Date; seconds?: unknown };
+      if (typeof maybeTimestamp.toDate === 'function' || typeof maybeTimestamp.seconds === 'number') {
+        return value;
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (v === undefined || v === null) continue;
+        out[k] = stripNullsAndUndefinedDeep(v);
+      }
+      return out as T;
+    }
+    return value;
+  }
+
+  function coerceTimestampToIsoString(val: unknown): string | undefined {
+    if (val === undefined || val === null || val === '') return undefined;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      return trimmed ? trimmed.slice(0, 64) : undefined;
+    }
+    if (val instanceof Date && !isNaN(val.getTime())) {
+      return val.toISOString();
+    }
+    if (typeof val === 'object') {
+      const maybe = val as { toDate?: () => Date; seconds?: number };
+      if (typeof maybe.toDate === 'function') {
+        const dt = maybe.toDate();
+        if (dt instanceof Date && !isNaN(dt.getTime())) {
+          return dt.toISOString();
+        }
+      }
+      if (typeof maybe.seconds === 'number' && Number.isFinite(maybe.seconds)) {
+        return new Date(maybe.seconds * 1000).toISOString();
+      }
+    }
+    return undefined;
+  }
+
+  function isFirestoreTimestampLike(val: unknown): boolean {
+    if (!val || typeof val !== 'object') return false;
+    const maybe = val as { toDate?: unknown; seconds?: unknown; nanoseconds?: unknown };
+    return typeof maybe.toDate === 'function' && typeof maybe.seconds === 'number' && typeof maybe.nanoseconds === 'number';
+  }
+
+  function coerceBoundedString(val: unknown, maxLen: number): string | undefined {
+    if (val === undefined || val === null) return undefined;
+    if (typeof val !== 'string') return undefined;
+    return val.slice(0, maxLen);
+  }
+
+  function coerceFiniteNumber(val: unknown, min: number, max: number): number | undefined {
+    if (val === undefined || val === null || val === '') return undefined;
+    const num = typeof val === 'number' ? val : Number(val);
+    if (!Number.isFinite(num)) return undefined;
+    return Math.min(max, Math.max(min, num));
+  }
+
+  /**
+   * Sanitizes a CNCJob object so every key, enum, date, time, string bound, and numeric field
+   * satisfies firestore.rules `isValidCncJob(...)` without `null` optional fields or legacy keys.
+   */
+  export function sanitizeCNCJobForFirestore(
+    job: Partial<CNCJob> & Record<string, unknown>,
+    options?: { preservedCreatedAt?: unknown }
+  ): CNCJob {
+    const raw = (job || {}) as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+
+    for (const [key, value] of Object.entries(raw)) {
+      if (!CNC_JOB_ALLOWED_KEY_SET.has(key)) continue;
+      if (value === undefined || value === null) continue;
+      out[key] = value;
+    }
+
+    // 1. Required fields in isValidCncJob: id, job_date, job_type, status, created_at
+    const rawId = typeof out.id === 'string' ? out.id.trim() : '';
+    const safeId = /^[a-zA-Z0-9_-]{1,128}$/.test(rawId)
+      ? rawId
+      : rawId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || `cnc_job_${Date.now()}`;
+    out.id = safeId;
+
+    const normJobDate = normalizeISTCalendarYMD(out.job_date) || getKolkataDateString();
+    out.job_date = normJobDate;
+
+    const rawJobType = typeof out.job_type === 'string' ? out.job_type.trim() : '';
+    const matchedJobType = CNC_ALLOWED_JOB_TYPES.find(
+      (t) => t.toLowerCase() === rawJobType.toLowerCase()
+    );
+    out.job_type = matchedJobType || 'Other';
+
+    const rawStatus = typeof out.status === 'string' ? out.status.trim() : '';
+    const matchedStatus = CNC_ALLOWED_STATUSES.find(
+      (s) => s.toLowerCase() === rawStatus.toLowerCase()
+    );
+    out.status = matchedStatus || 'Queued';
+
+    if (options?.preservedCreatedAt !== undefined) {
+      if (isFirestoreTimestampLike(options.preservedCreatedAt)) {
+        out.created_at = options.preservedCreatedAt;
+      } else {
+        const preservedStr = coerceTimestampToIsoString(options.preservedCreatedAt);
+        out.created_at = preservedStr || coerceTimestampToIsoString(out.created_at) || new Date().toISOString();
+      }
+    } else if (isFirestoreTimestampLike(out.created_at)) {
+      // Preserve native Firestore Timestamp if present on server
+    } else {
+      out.created_at = coerceTimestampToIsoString(out.created_at) || new Date().toISOString();
+    }
+
+    // 2. Date & timestamp optional strings
+    if ('completion_date' in out) {
+      if (out.completion_date === '') {
+        out.completion_date = '';
+      } else {
+        const normCompDate = normalizeISTCalendarYMD(out.completion_date);
+        if (normCompDate) {
+          out.completion_date = normCompDate;
+        } else {
+          delete out.completion_date;
+        }
+      }
+    }
+
+    if ('billing_date' in out) {
+      if (out.billing_date === '') {
+        out.billing_date = '';
+      } else {
+        const normBillDate = normalizeISTCalendarYMD(out.billing_date);
+        if (normBillDate) {
+          out.billing_date = normBillDate;
+        } else {
+          delete out.billing_date;
+        }
+      }
+    }
+
+    for (const tsKey of [
+      'invoiced_at',
+      'status_corrected_at',
+      'deleted_at',
+      'uploadedAt',
+      'design_file_uploaded_at',
+      'completed_at',
+      'updated_at',
+    ] as const) {
+      if (tsKey in out) {
+        const iso = coerceTimestampToIsoString(out[tsKey]);
+        if (iso !== undefined) {
+          out[tsKey] = iso;
+        } else {
+          delete out[tsKey];
+        }
+      }
+    }
+
+    // 3. Enums & booleans
+    if ('billing_status' in out) {
+      const val = String(out.billing_status);
+      if (!(CNC_ALLOWED_BILLING_STATUSES as readonly string[]).includes(val)) {
+        delete out.billing_status;
+      }
+    }
+
+    if ('date_review_status' in out) {
+      if (out.date_review_status !== 'verified' && out.date_review_status !== 'needs_review') {
+        delete out.date_review_status;
+      }
+    }
+
+    for (const boolKey of ['is_deleted', 'is_overnight'] as const) {
+      if (boolKey in out && typeof out[boolKey] !== 'boolean') {
+        delete out[boolKey];
+      }
+    }
+
+    // 4. Bounded strings & non-empty machine_name rule
+    if ('machine_name' in out) {
+      const trimmedMachine = typeof out.machine_name === 'string' ? out.machine_name.trim() : '';
+      if (trimmedMachine.length >= 1) {
+        out.machine_name = trimmedMachine.slice(0, 60);
+      } else {
+        delete out.machine_name;
+      }
+    }
+
+    const stringBounds: Array<[string, number]> = [
+      ['order_id', 128],
+      ['article_no', 120],
+      ['customer_name', 160],
+      ['jobName', 160],
+      ['job_number', 120],
+      ['invoice_ref', 120],
+      ['invoiced_by', 128],
+      ['status_correction_reason', 500],
+      ['status_corrected_by', 128],
+      ['product_name', 240],
+      ['material', 120],
+      ['dimensions', 120],
+      ['tool_id', 128],
+      ['tool_name', 160],
+      ['design_time_unit', 32],
+      ['completion_time_unit', 32],
+      ['machine_running_time', 16],
+      ['operator_id', 128],
+      ['operator_name', 120],
+      ['notes', 2000],
+      ['design_file', 512],
+      ['fileName', 255],
+      ['fileUrl', 2048],
+      ['storagePath', 512],
+      ['design_file_url', 2048],
+      ['design_file_name', 255],
+      ['image_url', 2048],
+      ['created_by', 128],
+    ];
+    for (const [key, maxLen] of stringBounds) {
+      if (key in out) {
+        const coerced = coerceBoundedString(out[key], maxLen);
+        if (coerced !== undefined) {
+          out[key] = coerced;
+        } else {
+          delete out[key];
+        }
+      }
+    }
+
+    // 5. Strict 24h HH:MM times
+    for (const timeKey of ['start_time', 'stop_time'] as const) {
+      if (timeKey in out) {
+        if (out[timeKey] === '') {
+          out[timeKey] = '';
+        } else if (typeof out[timeKey] === 'string') {
+          const normalized = normalize24HourTimeInput(out[timeKey] as string);
+          if (isValid24HourTime(normalized)) {
+            out[timeKey] = normalized;
+          } else {
+            delete out[timeKey];
+          }
+        } else {
+          delete out[timeKey];
+        }
+      }
+    }
+
+    // 6. Numbers
+    const numberBounds: Array<[string, number, number]> = [
+      ['invoiced_amount', 0, 10000000],
+      ['paid_amount', 0, 10000000],
+      ['amount', 0, 10000000],
+      ['run_time_minutes', 0, 100000],
+      ['design_time_minutes', 0, 100000],
+      ['design_time_value', 0, 100000],
+      ['completion_time_minutes', 0, 100000],
+      ['completion_time_value', 0, 100000],
+      ['fileSize', 0, 104857600],
+      ['design_file_size', 0, 104857600],
+      ['program_files_count', 0, 10000],
+    ];
+    for (const [key, minVal, maxVal] of numberBounds) {
+      if (key in out) {
+        const num = coerceFiniteNumber(out[key], minVal, maxVal);
+        if (num !== undefined) {
+          out[key] = num;
+        } else {
+          delete out[key];
+        }
+      }
+    }
+
+    // 7. Bounded arrays
+    if ('time_sessions' in out) {
+      if (Array.isArray(out.time_sessions)) {
+        out.time_sessions = stripNullsAndUndefinedDeep(out.time_sessions.slice(0, 50));
+      } else {
+        delete out.time_sessions;
+      }
+    }
+    if ('payment_transactions' in out) {
+      if (Array.isArray(out.payment_transactions)) {
+        out.payment_transactions = stripNullsAndUndefinedDeep(out.payment_transactions.slice(0, 100));
+      } else {
+        delete out.payment_transactions;
+      }
+    }
+
+    return out as unknown as CNCJob;
+  }
+
+  /**
+   * Builds a minimal partial update payload restricted to operator-editable fields in firestore.rules,
+   * preventing null-stripping on untouched non-operator keys from triggering affectedKeys() denials.
+   */
+  export function buildOperatorCNCJobUpdatePatch(
+    sanitizedJob: CNCJob,
+    prevData?: Record<string, unknown>
+  ): Record<string, unknown> {
+    const src = sanitizedJob as unknown as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    for (const key of CNC_OPERATOR_EDITABLE_KEYS) {
+      if (!(key in src) || src[key] === undefined) continue;
+      const nextVal = src[key];
+      const prevVal = prevData ? prevData[key] : undefined;
+      const isEqual =
+        typeof nextVal === 'object' || typeof prevVal === 'object'
+          ? JSON.stringify(nextVal ?? null) === JSON.stringify(prevVal ?? null)
+          : nextVal === prevVal;
+      if (!isEqual) {
+        patch[key] = nextVal;
+      }
+    }
+    if (Object.keys(patch).length === 0) {
+      patch.updated_at =
+        typeof src.updated_at === 'string' && src.updated_at
+          ? src.updated_at
+          : new Date().toISOString();
+    }
+    return patch;
+  }
+

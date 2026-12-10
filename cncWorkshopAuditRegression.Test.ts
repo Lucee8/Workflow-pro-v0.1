@@ -13,6 +13,9 @@
   } from './src/types';
   import { formatToDDMMYYYY, parseToInputDate } from './src/utils';
   import {
+    CNC_JOB_ALLOWED_FIRESTORE_KEYS,
+    CNC_OPERATOR_EDITABLE_KEYS,
+    buildOperatorCNCJobUpdatePatch,
     computeOperatorJobStats,
     filterJobsForUser,
     formatDateDDMMYYYY as formatCNCHelperDDMMYYYY,
@@ -20,6 +23,7 @@
     getLocalDateYYYYMMDD,
     getLocalTimeHHMM,
     resolveNormalizedCNCMachine,
+    sanitizeCNCJobForFirestore,
     splitCNCJobMachiningMinutesByISTDate,
     sumCNCJobMachiningMinutesInRange,
   } from './src/components/cncHelpers';
@@ -1766,6 +1770,93 @@
     });
   });
 
+  describe('Phase 6 Regression: Firestore CNCJob Sanitization & Operator Diff Isolation', () => {
+    it('strips null optional fields, drops unknown legacy keys, and normalizes dates/times/timestamps', () => {
+      const serverTs = {
+        seconds: 1796700000,
+        nanoseconds: 0,
+        toDate: () => new Date(1796700000 * 1000),
+      };
 
+      const dirtyJob = {
+        id: 'cnc_job_legacy_1',
+        jobName: 'Dinesh fali 1',
+        job_number: 'CNC-2026-101',
+        job_date: '08/12/2026',
+        completion_date: '08/12/2026',
+        job_type: 'Carving',
+        status: 'Completed',
+        machine_name: '   ', // empty/whitespace must be omitted rather than sent as ''
+        start_time: '9:10',
+        stop_time: '13:10',
+        amount: '350',
+        run_time_minutes: 240,
+        operator_id: null,
+        order_id: null,
+        tool_id: null,
+        customer_name: null,
+        billing_date: null,
+        notes: null,
+        legacy_extra_field: 'should be stripped',
+        __typename: 'LegacyCNCJob',
+        created_at: { seconds: 1796600000, nanoseconds: 0 },
+        updated_at: '2026-12-09T10:00:00.000Z',
+      } as unknown as CNCJob & Record<string, unknown>;
 
+      const sanitized = sanitizeCNCJobForFirestore(dirtyJob, { preservedCreatedAt: serverTs });
+      const allowedSet = new Set<string>(CNC_JOB_ALLOWED_FIRESTORE_KEYS);
 
+      for (const [k, v] of Object.entries(sanitized)) {
+        assert.equal(allowedSet.has(k), true, `Unexpected key leaked: ${k}`);
+        assert.notEqual(v, null, `Null optional value leaked for key: ${k}`);
+        assert.notEqual(v, undefined, `Undefined value leaked for key: ${k}`);
+      }
+
+      assert.equal(sanitized.id, 'cnc_job_legacy_1');
+      assert.equal(sanitized.job_date, '2026-12-08');
+      assert.equal(sanitized.completion_date, '2026-12-08');
+      assert.equal(sanitized.start_time, '09:10');
+      assert.equal(sanitized.stop_time, '13:10');
+      assert.equal(sanitized.amount, 350);
+      assert.equal('machine_name' in sanitized, false);
+      assert.equal('legacy_extra_field' in (sanitized as unknown as Record<string, unknown>), false);
+      assert.equal(sanitized.created_at, serverTs as unknown as string);
+    });
+
+    it('restricts operator update diffs strictly to CNC_OPERATOR_EDITABLE_KEYS', () => {
+      const existingDoc: Record<string, unknown> = {
+        id: 'cnc_job_op_1',
+        order_id: 'ord_1',
+        operator_id: 'op_swapnil',
+        operator_name: 'swapnildesigner',
+        job_date: '2026-12-08',
+        job_type: 'Turning',
+        machine_name: 'Big',
+        amount: 600,
+        status: 'In Progress',
+        created_at: '2026-12-08T04:00:00.000Z',
+        billing_status: 'uninvoiced',
+      };
+
+      const nextSanitized = sanitizeCNCJobForFirestore({
+        ...(existingDoc as unknown as CNCJob),
+        amount: 9999, // restricted field attempt
+        order_id: 'tampered_ord', // restricted field attempt
+        status: 'Completed',
+        completion_date: '2026-12-08',
+        completed_at: '2026-12-08T12:30:00.000Z',
+        updated_at: '2026-12-08T12:30:00.000Z',
+      });
+
+      const patch = buildOperatorCNCJobUpdatePatch(nextSanitized, existingDoc);
+      const editableSet = new Set<string>(CNC_OPERATOR_EDITABLE_KEYS);
+      for (const k of Object.keys(patch)) {
+        assert.equal(editableSet.has(k), true, `Non-operator key included in patch: ${k}`);
+      }
+      assert.equal(patch.status, 'Completed');
+      assert.equal(patch.completion_date, '2026-12-08');
+      assert.equal('amount' in patch, false);
+      assert.equal('order_id' in patch, false);
+      assert.equal('created_at' in patch, false);
+    });
+  });

@@ -425,7 +425,7 @@
         "created_by": { "type": "string" },
         "updated_at": { "type": "string" }
       },
-      "required": ["id", "job_date", "product_name", "job_type", "status", "created_at"]
+      "required": ["id", "job_date", "job_type", "status", "created_at"]
     },
     "cncProgramFile": {
       "title": "CNC Program File",

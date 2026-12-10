@@ -8,6 +8,7 @@ import {
   OrderStage,
   Customer,
   CRMCustomer,
+  CRMPayment,
   CRMQuotation,
   Payment,
   StatusLog,
@@ -15,6 +16,13 @@ import {
   normalizeStage,
 } from '../types';
 import { compareOrdersByArticleSerialDesc, parseToInputDate, formatToDDMMYYYY } from '../utils';
+import {
+  findLinkedQuotationsForOrder,
+  getQuotationBreakdown,
+  isInvoicedQuotation,
+  resolveOrderFinancialSummary,
+} from './orderQuotationHelpers';
+import { getLinkedOrdersForQuotation } from './quotationHelpers';
 
 export type PipelineStageKey =
   | 'Pending'
@@ -353,7 +361,8 @@ export function resolveOrderDetailsContext(
   crmQuotations: CRMQuotation[],
   payments: Payment[],
   users: User[],
-  statusLogs: StatusLog[]
+  statusLogs: StatusLog[],
+  crmPayments: CRMPayment[] = []
 ): ResolvedOrderDetailsContext {
   const dirCust = customers.find((c) => c.id === order.customer_id);
   const crmCust = crmCustomers.find((c) => c.id === order.customer_id);
@@ -366,46 +375,87 @@ export function resolveOrderDetailsContext(
     dirCust?.address ||
     '';
 
-  const quotationRef = order.quotation_ref || order.parent_order_id || undefined;
-  const quotation = quotationRef
-    ? crmQuotations.find((q) => q.id === quotationRef)
-    : undefined;
+  const orderPool = allOrders.length > 0 ? allOrders : [order];
+  const linkedQuotations = findLinkedQuotationsForOrder(order, crmQuotations, orderPool);
+  const invoicedQuote = linkedQuotations.find((q) => isInvoicedQuotation(q, crmPayments));
+  const quotation = invoicedQuote || linkedQuotations[0];
+  const quotationRef = quotation?.id || order.quotation_ref || order.parent_order_id || undefined;
 
-  const siblingOrders = quotationRef
-    ? allOrders.filter((o) => o.quotation_ref === quotationRef || o.parent_order_id === quotationRef)
+  const siblingOrders = quotation
+    ? getLinkedOrdersForQuotation(quotation, orderPool)
+    : quotationRef
+    ? orderPool.filter((o) => o.quotation_ref === quotationRef || o.parent_order_id === quotationRef)
     : [order];
+  const effectiveSiblings = siblingOrders.some((o) => o.id === order.id)
+    ? siblingOrders
+    : [order, ...siblingOrders];
 
-  const orderPayment = payments.find((p) => p.order_id === order.id);
-
-  // Compute financial totals strictly from linked quotation or actual order/payment records
+  // Compute financial totals strictly from linked Invoiced Quotation (or fallback when none exists)
   let quoteTotal = 0;
   let advancePaid = 0;
   let balanceDue = 0;
 
   if (quotation) {
-    quoteTotal = Number(quotation.totalAmount) || 0;
-    const siblingOrderIds = new Set(siblingOrders.map((o) => o.id));
-    const siblingPayments = payments.filter((p) => siblingOrderIds.has(p.order_id));
-    if (siblingPayments.length > 0) {
-      advancePaid = siblingPayments.reduce((sum, p) => sum + (Number(p.advance_paid) || 0), 0);
-      const totalFromPays = siblingPayments.reduce((sum, p) => sum + (Number(p.total_amount) || 0), 0);
-      if (quoteTotal === 0 && totalFromPays > 0) quoteTotal = totalFromPays;
-      balanceDue = Math.max(0, quoteTotal - advancePaid);
-    } else {
-      advancePaid = Number(quotation.received_amount) || 0;
-      balanceDue = Math.max(0, quoteTotal - advancePaid);
+    const breakdown = getQuotationBreakdown(quotation);
+    quoteTotal = breakdown.grandTotal;
+    const siblingOrderIds = new Set(effectiveSiblings.map((o) => o.id));
+    const qId = (quotation.id || '').trim();
+
+    // Sum deduplicated order payments linked to any sibling order or directly to the quotation ID
+    const seenOrderPayKeys = new Set<string>();
+    let orderPaySum = 0;
+    let hasOrderPayments = false;
+    for (const p of payments || []) {
+      if (!p) continue;
+      if (p.order_id !== qId && (!p.order_id || !siblingOrderIds.has(p.order_id))) continue;
+      const key = p.id || `${p.order_id}_${p.payment_date}_${p.advance_paid}`;
+      if (seenOrderPayKeys.has(key)) continue;
+      seenOrderPayKeys.add(key);
+      hasOrderPayments = true;
+      orderPaySum += Math.max(0, Number(p.advance_paid) || Number((p as unknown as Record<string, unknown>).amount) || 0);
     }
-  } else if (orderPayment) {
-    quoteTotal = Number(orderPayment.total_amount) || Number(order.total_amount) || 0;
-    advancePaid = Number(orderPayment.advance_paid) || 0;
-    balanceDue =
-      orderPayment.balance_due !== undefined
-        ? Math.max(0, Number(orderPayment.balance_due))
-        : Math.max(0, quoteTotal - advancePaid);
-  } else {
-    quoteTotal = Number(order.total_amount) || 0;
-    advancePaid = Number(order.advance_paid) || 0;
+
+    const seenCrmPayKeys = new Set<string>();
+    let crmPaySum = 0;
+    for (const cp of crmPayments || []) {
+      if (!cp) continue;
+      if (cp.id !== `pay_${qId}` && cp.order_id !== qId && (!cp.order_id || !siblingOrderIds.has(cp.order_id))) {
+        continue;
+      }
+      const key = cp.id || `${cp.order_id}_${cp.payment_date}_${cp.advance_paid}`;
+      if (seenCrmPayKeys.has(key)) continue;
+      seenCrmPayKeys.add(key);
+      crmPaySum += Math.max(0, Number(cp.advance_paid) || 0);
+    }
+
+    if (hasOrderPayments && orderPaySum > 0) {
+      advancePaid = Math.max(orderPaySum, breakdown.receivedAmount, crmPaySum);
+    } else {
+      advancePaid = Math.max(orderPaySum, breakdown.receivedAmount, crmPaySum);
+    }
+    if (quoteTotal === 0) {
+      const summary = resolveOrderFinancialSummary({
+        order,
+        allOrders: orderPool,
+        crmQuotations,
+        payments,
+        crmPayments,
+      });
+      quoteTotal = summary.totalAmount;
+      advancePaid = summary.advancePaid;
+    }
     balanceDue = Math.max(0, quoteTotal - advancePaid);
+  } else {
+    const summary = resolveOrderFinancialSummary({
+      order,
+      allOrders: orderPool,
+      crmQuotations,
+      payments,
+      crmPayments,
+    });
+    quoteTotal = summary.totalAmount;
+    advancePaid = summary.advancePaid;
+    balanceDue = summary.balanceDue;
   }
 
   const paymentStatus: 'Paid' | 'Partial' | 'Unpaid' =
@@ -467,7 +517,10 @@ export function buildOrdersCSV(
   customers: Customer[],
   crmCustomers: CRMCustomer[],
   users: User[],
-  payments: Payment[]
+  payments: Payment[],
+  crmQuotations: CRMQuotation[] = [],
+  crmPayments: CRMPayment[] = [],
+  allOrders: Order[] = orders
 ): string {
   const headers = [
     'Article No',
@@ -498,10 +551,16 @@ export function buildOrdersCSV(
       customers.find((c) => c.id === o.customer_id);
     const carp = users.find((u) => u.id === o.carpenter_id);
     const pol = o.polish_person_id ? users.find((u) => u.id === o.polish_person_id) : undefined;
-    const pay = payments.find((p) => p.order_id === o.id);
-    const totalAmt = pay ? Number(pay.total_amount) : Number(o.total_amount) || 0;
-    const advAmt = pay ? Number(pay.advance_paid) : Number(o.advance_paid) || 0;
-    const balAmt = pay ? Number(pay.balance_due) : Math.max(0, totalAmt - advAmt);
+    const summary = resolveOrderFinancialSummary({
+      order: o,
+      allOrders,
+      crmQuotations,
+      payments,
+      crmPayments,
+    });
+    const totalAmt = summary.totalAmount;
+    const advAmt = summary.advancePaid;
+    const balAmt = summary.balanceDue;
 
     return [
       o.article_no,

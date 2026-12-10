@@ -4,14 +4,7 @@
  */
 
 import { initializeApp, getApp, getApps } from 'firebase/app';
-import { 
-  initializeAuth, 
-  browserLocalPersistence,
-  browserSessionPersistence, 
-  inMemoryPersistence, 
-  browserPopupRedirectResolver,
-  getAuth 
-} from 'firebase/auth';
+import { getAuth } from 'firebase/auth';
 import { 
   initializeFirestore, 
   getFirestore,
@@ -25,11 +18,11 @@ import firebaseConfig from '../firebase-applet-config.json';
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 
 // Resolve Firestore database ID properly (respects named databases including ai-studio-* instances)
-const rawDbId = (firebaseConfig as any).firestoreDatabaseId;
-const databaseId = rawDbId && rawDbId !== "(default)" ? rawDbId : undefined;
+const rawDbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+const databaseId = rawDbId && rawDbId !== '(default)' ? rawDbId : undefined;
 
 function getOrInitFirestore() {
-  let cacheConfig: any = {};
+  let cacheConfig: Record<string, unknown> = {};
   try {
     cacheConfig = {
       localCache: persistentLocalCache({
@@ -46,11 +39,18 @@ function getOrInitFirestore() {
   };
 
   try {
-    return databaseId 
-      ? initializeFirestore(app, settings, databaseId) 
+    return databaseId
+      ? initializeFirestore(app, settings, databaseId)
       : initializeFirestore(app, settings);
   } catch {
-    return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+    try {
+      const minimalSettings = { experimentalForceLongPolling: true };
+      return databaseId
+        ? initializeFirestore(app, minimalSettings, databaseId)
+        : initializeFirestore(app, minimalSettings);
+    } catch {
+      return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+    }
   }
 }
 

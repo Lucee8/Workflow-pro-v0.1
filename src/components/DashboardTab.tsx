@@ -27,6 +27,8 @@
     getKolkataDaysAgoDateString,
     isDateInBounds,
   } from './DateRangeFilter';
+  import { getQuotationBreakdown } from './orderQuotationHelpers';
+  import { getLinkedOrdersForQuotation } from './quotationHelpers';
 
   interface DashboardTabProps {
     orders: Order[];
@@ -109,17 +111,11 @@
     let totalInvoiceOverpayment = 0;
 
     invoicedQuotations.forEach((q) => {
-      const qTotal = Math.max(0, Number(q.totalAmount) || 0);
-      const ordBase = q.id.includes('QT') ? q.id.replace('QT', 'ORD') : '';
+      const breakdown = getQuotationBreakdown(q);
+      const qTotal = breakdown.grandTotal;
 
       // Find orders explicitly linked back to this INVOICED quotation
-      const linkedOrders = (orders || []).filter((o) => {
-        if (!o || !o.id) return false;
-        if (o.quotation_ref === q.id || o.parent_order_id === q.id) return true;
-        if (ordBase && (o.id === ordBase || o.id.startsWith(`${ordBase}-`))) return true;
-        if (hasExactReferenceToken(o.special_notes, q.id)) return true;
-        return false;
-      });
+      const linkedOrders = getLinkedOrdersForQuotation(q, orders || []);
 
       const linkedOrderIds = new Set(linkedOrders.map((o) => o.id).filter(Boolean));
 
@@ -154,7 +150,7 @@
         const isLinked =
           cp.id === `pay_${q.id}` ||
           cp.order_id === q.id ||
-          (Boolean(cp.order_id) && cp.order_id != null && linkedOrderIds.has(cp.order_id));
+          (Boolean(cp.order_id) && linkedOrderIds.has(cp.order_id));
 
         if (isLinked) {
           usedCrmPaymentIds.add(cpKey);

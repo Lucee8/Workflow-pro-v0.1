@@ -1062,3 +1062,488 @@ export interface ActivityEvent {
   /** Server-generated timestamp (normalized to ISO string on client read) */
   createdAt: string;
 }
+
+// ==========================================
+// HARDWARE MANAGEMENT V2 MODULE TYPES (STAGE 2)
+// ==========================================
+
+export type HardwareCategory =
+  | 'Hinges'
+  | 'Handles'
+  | 'Drawer Channels'
+  | 'Screws'
+  | 'Locks'
+  | 'Brackets'
+  | 'Fasteners'
+  | 'Glass Fittings'
+  | 'Other Accessories';
+
+export type HardwareStockStatus = 'OUT OF STOCK' | 'REORDER' | 'ADEQUATE';
+
+export type HardwareTransactionType =
+  | 'OPENING'
+  | 'PURCHASE'
+  | 'ISSUE'
+  | 'RETURN'
+  | 'ADJUSTMENT'
+  | 'REVERSAL';
+
+export type HardwareReversibleTxType = 'OPENING' | 'PURCHASE' | 'ISSUE' | 'RETURN' | 'ADJUSTMENT';
+
+export type HardwareJobStatus = 'Active' | 'Completed';
+
+export type SellingPriceSource = 'order_total_amount' | 'admin_override' | 'unset';
+
+export interface HardwareItemV2 {
+  id: string;
+  name: string;
+  category: HardwareCategory | string;
+  item_code?: string;
+  item_code_normalized?: string;
+  brand?: string;
+  unit: string;
+  low_threshold: number;
+  /** Authoritative cached balance derived from non-reversed ledger transactions */
+  available_stock: number;
+  /** @deprecated Preserved for legacy MRP UI / compatibility only; not used by Hardware V2 allocations */
+  reserved_stock: number;
+  /** Synced with avg_unit_cost for legacy MRP compatibility */
+  unit_cost: number;
+  /** Weighted Moving Average unit cost (4 decimals) */
+  avg_unit_cost: number;
+  /** Inventory asset value at WMA (2 decimals, floored at 0) */
+  stock_value: number;
+  supplier: string;
+  default_supplier_id?: string;
+  /** Purchase price trend snapshots (excl. GST) */
+  first_purchase_rate: number | null;
+  previous_purchase_rate: number | null;
+  latest_unit_cost: number;
+  latest_purchase_date?: string;
+  purchase_count: number;
+  /** Ledger quantity breakdown aggregates */
+  opening_qty: number;
+  purchased_qty: number;
+  issued_qty: number;
+  returned_qty: number;
+  adjusted_qty: number;
+  /** Strict monotonic per-item ledger sequence counter */
+  ledger_sequence: number;
+  last_ledger_tx_id?: string;
+  ledger_migrated?: boolean;
+  is_archived?: boolean;
+  archived_at?: string;
+  archived_by?: string;
+  archive_reason?: string;
+  created_at?: string;
+  created_by?: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface HardwareItemCodeReservation {
+  /** Normalized SKU document ID in mrp_hardware_item_codes */
+  id: string;
+  item_code: string;
+  item_code_normalized: string;
+  item_id: string;
+  active: boolean;
+  created_at: string;
+  created_by: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface HardwareSupplier {
+  id: string;
+  name: string;
+  contact_person?: string;
+  phone?: string;
+  email?: string;
+  gst_number?: string;
+  address?: string;
+  notes?: string;
+  is_active: boolean;
+  created_at: string;
+  created_by: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface HardwareLedgerTransaction {
+  id: string;
+  item_id: string;
+  item_code?: string;
+  item_name: string;
+  tx_type: HardwareTransactionType;
+  /** Strict per-item monotonic sequence used as authoritative replay order */
+  ledger_sequence: number;
+  /** Operational/backdated date (YYYY-MM-DD) for reporting & price history */
+  transaction_date: string;
+  /** Unsigned magnitude (> 0 for OPENING/PURCHASE/ISSUE/RETURN/REVERSAL); 0 only for zero-opening migration */
+  quantity: number;
+  /** Signed stock delta applied by this entry (+ inflow / - outflow) */
+  signed_quantity: number;
+  /** Unit cost excl. GST (4 decimals) */
+  unit_cost: number;
+  /** Total valuation impact excl. GST (2 decimals, unsigned magnitude) */
+  total_cost_excl_gst: number;
+  /** Informational GST metadata on PURCHASE entries; never included in WMA/valuation */
+  gst_percent?: number;
+  gst_amount?: number;
+  total_incl_gst?: number;
+  invoice_no?: string;
+  invoice_batch_id?: string;
+  supplier_id?: string;
+  supplier_name?: string;
+  /** Linkage to OrderFlow / Hardware Job for ISSUE, RETURN & related REVERSAL */
+  job_id?: string;
+  job_number?: string;
+  order_id?: string;
+  order_line_id?: string;
+  article_no?: string;
+  /** Linkage to recipient / returner workshop staff */
+  staff_id?: string;
+  staff_name?: string;
+  /** Return & Reversal immutable linkage */
+  original_issue_tx_id?: string;
+  reversed_tx_id?: string;
+  reversed_tx_type?: HardwareReversibleTxType;
+  reversal_reason?: string;
+  /** Negative stock Admin override metadata */
+  negative_stock_override?: boolean;
+  override_reason?: string;
+  reason?: string;
+  notes?: string;
+  /** Before/After balance snapshots at posting time */
+  stock_before: number;
+  stock_after: number;
+  avg_cost_before: number;
+  avg_cost_after: number;
+  stock_value_before: number;
+  stock_value_after: number;
+  /** Deterministic proof flag */
+  is_migration?: boolean;
+  created_at: string;
+  created_by: string;
+  created_by_name?: string;
+  created_by_role: UserRole | string;
+}
+
+export interface HardwarePurchaseBatch {
+  id: string;
+  invoice_no?: string;
+  transaction_date: string;
+  supplier_id?: string;
+  supplier_name?: string;
+  tx_ids: string[];
+  item_ids: string[];
+  line_count: number;
+  taxable_total: number;
+  gst_total: number;
+  total_incl_gst: number;
+  notes?: string;
+  status: 'Posted' | 'Partially Reversed' | 'Reversed';
+  reversed_tx_ids?: string[];
+  reversed_at?: string;
+  reversed_by?: string;
+  reversal_reason?: string;
+  created_at: string;
+  created_by: string;
+  created_by_name?: string;
+}
+
+export interface HardwareIssueAllocation {
+  /** Matches issue transaction ID (`issue_tx_id`) */
+  id: string;
+  issue_tx_id: string;
+  item_id: string;
+  item_code?: string;
+  item_name: string;
+  job_id?: string;
+  job_number?: string;
+  order_id?: string;
+  issued_quantity: number;
+  returned_quantity: number;
+  remaining_returnable_quantity: number;
+  locked_unit_cost: number;
+  is_reversed: boolean;
+  reversed_by_tx_id?: string;
+  last_tx_id: string;
+  created_at: string;
+  created_by: string;
+  updated_at: string;
+}
+
+export interface HardwareJob {
+  /** Deterministic ID: `hwjob_${order_id}` or `hwjob_${order_id}__${sanitized_order_line_id}` */
+  id: string;
+  /** Strictly monotonic sequential format: J-001, J-002, ... */
+  job_number: string;
+  order_id: string;
+  order_line_id: string;
+  parent_order_id?: string;
+  order_doc_id?: string;
+  article_no: string;
+  customer_id?: string;
+  customer_name: string;
+  product_name: string;
+  category?: string;
+  sub_category?: string;
+  quantity_units?: number;
+  selling_price: number;
+  selling_price_source: SellingPriceSource;
+  /** Approved standardized job costing fields */
+  issued_qty_total: number;
+  returned_qty_total: number;
+  net_qty_total: number;
+  issued_cost_total: number;
+  returned_cost_total: number;
+  net_hardware_cost: number;
+  status: HardwareJobStatus;
+  review_required?: boolean;
+  review_reason?: string;
+  last_ledger_tx_id?: string;
+  created_at: string;
+  created_by: string;
+  updated_at?: string;
+  updated_by?: string;
+  completed_at?: string;
+  completed_by?: string;
+  reopened_at?: string;
+  reopened_by?: string;
+  reopen_reason?: string;
+}
+
+export interface HardwareStaffMember {
+  id: string;
+  staff_code: string;
+  staff_code_normalized: string;
+  name: string;
+  designation: string;
+  phone?: string;
+  email?: string;
+  has_login_account: boolean;
+  linked_user_id?: string;
+  linked_user_email?: string;
+  is_active: boolean;
+  notes?: string;
+  created_at: string;
+  created_by: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface HardwareStaffCodeReservation {
+  id: string;
+  staff_code: string;
+  staff_code_normalized: string;
+  staff_id: string;
+  active: boolean;
+  created_at: string;
+  created_by: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface HardwareCountersDoc {
+  id: 'counters';
+  next_job_seq: number;
+  last_job_number?: string;
+  last_job_id?: string;
+  updated_at: string;
+  updated_by?: string;
+}
+
+// ==========================================
+// STAGE 4: INDEPENDENT HARDWARE PERMISSIONS & LEAST-PRIVILEGE PROJECTIONS
+// ==========================================
+
+export type HardwarePermissionKey =
+  | 'dashboard.view'
+  | 'items.view'
+  | 'items.manage'
+  | 'items.archive'
+  | 'items.migrate_legacy'
+  | 'suppliers.view'
+  | 'suppliers.manage'
+  | 'purchases.view'
+  | 'purchases.create'
+  | 'purchases.reverse'
+  | 'issues.view'
+  | 'issues.create'
+  | 'issues.override_negative'
+  | 'jobs.view'
+  | 'jobs.manage'
+  | 'jobs.complete'
+  | 'jobs.reopen'
+  | 'returns.view'
+  | 'returns.create'
+  | 'adjustments.view'
+  | 'adjustments.create'
+  | 'ledger.view'
+  | 'reports.view'
+  | 'reports.export'
+  | 'reversals.execute'
+  | 'staff.view'
+  | 'staff.manage'
+  | 'permissions.manage';
+
+export type HardwarePermissionPreset =
+  | 'none'
+  | 'viewer'
+  | 'storekeeper'
+  | 'hardware_manager'
+  | 'hardware_admin'
+  | 'custom';
+
+export type HardwarePermissionsMap = Record<HardwarePermissionKey, boolean>;
+
+export interface HardwareUserPermissionProfile {
+  /** Keyed by linked OrderFlow `/users/{userId}` document ID */
+  id: string;
+  user_id: string;
+  status: 'ACTIVE' | 'REVOKED';
+  preset: HardwarePermissionPreset;
+  permissions: HardwarePermissionsMap;
+  version: number;
+  updated_at: string;
+  updated_by: string;
+  updated_by_auth_uid: string;
+  updated_by_name: string;
+  reason: string;
+}
+
+export interface HardwarePermissionChangeEntry {
+  key: HardwarePermissionKey;
+  from: boolean;
+  to: boolean;
+}
+
+export interface HardwarePermissionLog {
+  id: string;
+  target_user_id: string;
+  target_user_name: string;
+  target_user_email: string;
+  actor_user_id: string;
+  actor_auth_uid: string;
+  actor_name: string;
+  preset_before: HardwarePermissionPreset;
+  preset_after: HardwarePermissionPreset;
+  permissions_before: HardwarePermissionsMap;
+  permissions_after: HardwarePermissionsMap;
+  changed_keys: HardwarePermissionChangeEntry[];
+  version_before: number;
+  version_after: number;
+  reason: string;
+  created_at: string;
+}
+
+export interface HardwareDashboardMovementProjection {
+  id: string;
+  ledger_sequence: number;
+  item_id: string;
+  item_name: string;
+  tx_type: HardwareTransactionType;
+  quantity: number;
+  signed_quantity: number;
+  transaction_date: string;
+  created_at: string;
+  negative_stock_override?: boolean;
+  /** Financial fields omitted unless caller holds financial visibility */
+  unit_cost?: number | null;
+  total_cost_excl_gst?: number | null;
+}
+
+export interface HardwareDashboardJobSummaryProjection {
+  id: string;
+  job_number: string;
+  article_no: string;
+  product_name: string;
+  status: HardwareJobStatus;
+  issued_qty_total: number;
+  review_required?: boolean;
+  /** Financial cost omitted unless caller holds financial or jobs visibility */
+  net_hardware_cost?: number | null;
+}
+
+export interface HardwarePriceTrendSummaryProjection {
+  item_id: string;
+  item_name: string;
+  item_code?: string;
+  unit: string;
+  latest_unit_cost: number;
+  first_purchase_rate: number | null;
+  previous_purchase_rate: number | null;
+  pct_change_vs_previous: number | null;
+  purchase_count: number;
+}
+
+export interface HardwarePriceTrendPointProjection {
+  tx_id: string;
+  item_id: string;
+  transaction_date: string;
+  supplier_name: string;
+  quantity: number;
+  unit_rate_excl_gst: number;
+  pct_change_vs_prev: number | null;
+}
+
+export interface HardwareDashboardProjection {
+  canViewFinancials: boolean;
+  canViewPriceTrends: boolean;
+  totalActiveItems: number;
+  archivedItemsCount: number;
+  totalStockUnits: number;
+  distinctCategoriesCount: number;
+  reorderCount: number;
+  outOfStockCount: number;
+  totalInventoryValue: number | null;
+  todayDate: string;
+  todayPurchasesCount: number;
+  todayPurchasesTaxable: number | null;
+  todayPurchasesGst: number | null;
+  todayIssuesCount: number;
+  todayIssuesJobsCount: number;
+  todayIssuesCost: number | null;
+  pendingJobsCount: number;
+  pendingJobsWithZeroStockItemRisk: number;
+  pendingJobsDistinctOrdersCount: number;
+  recentMovements: HardwareDashboardMovementProjection[];
+  pendingJobs: HardwareDashboardJobSummaryProjection[];
+  priceTrendHighlights: HardwarePriceTrendSummaryProjection[];
+}
+
+export interface HardwareStaffPickerProjection {
+  id: string;
+  staff_code?: string;
+  name: string;
+  designation: string;
+}
+
+export interface HardwareSupplierPickerProjection {
+  id: string;
+  name: string;
+  gst_number?: string;
+  is_active: boolean;
+}
+
+export interface HardwareJobPickerProjection {
+  id: string;
+  job_number: string;
+  order_id: string;
+  article_no: string;
+  product_name: string;
+  status: HardwareJobStatus;
+}
+
+export interface HardwareLinkedUserDirectoryProjection {
+  id: string;
+  name: string;
+  initials: string;
+  status: User['status'];
+  is_active: boolean;
+  is_super_admin_protected: boolean;
+}
+
+

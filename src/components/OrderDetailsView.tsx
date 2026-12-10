@@ -19,8 +19,14 @@ import {
   QCFailureInfo,
 } from '../types';
 import OrderQuotationAccess from './OrderQuotationAccess';
+import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
+import { db as firestorePlatformDb } from '../db/firebase';
 import { generateUUID } from '../db/store';
 import { formatToDDMMYYYY, parseToInputDate, compressImage } from '../utils';
+import {
+  extractUniqueQuotationRefsFromOrder,
+  resolveOrderFinancialSummary,
+} from './orderQuotationHelpers';
 import { 
   ChevronLeft, 
   Edit, 
@@ -241,13 +247,127 @@ export default function OrderDetailsView({
   // Tab Navigation State
   const [activeTab, setActiveTab] = React.useState<'details' | 'payments'>('details');
 
+  // Remote fallback fetch for any linked quotation refs missing from live synced state
+  const [remoteLinkedQuotations, setRemoteLinkedQuotations] = React.useState<CRMQuotation[]>([]);
+  const [remoteLinkedCrmPayments, setRemoteLinkedCrmPayments] = React.useState<CRMPayment[]>([]);
+
+  const candidateQuotationRefs = React.useMemo(
+    () => extractUniqueQuotationRefsFromOrder(order, orders),
+    [order, orders]
+  );
+
+  React.useEffect(() => {
+    let cancelled = false;
+    const localIds = new Set(
+      (crmQuotations || []).map((q) => (q?.id || '').trim().toUpperCase()).filter(Boolean)
+    );
+    const missingRefs = candidateQuotationRefs.filter(
+      (ref) => !localIds.has(ref.trim().toUpperCase())
+    );
+
+    if (missingRefs.length === 0) {
+      setRemoteLinkedQuotations([]);
+      setRemoteLinkedCrmPayments([]);
+      return;
+    }
+
+    const fetchMissing = async () => {
+      try {
+        const fetchedQuotes: CRMQuotation[] = [];
+        const fetchedCrmPayments: CRMPayment[] = [];
+
+        await Promise.all(
+          missingRefs.map(async (refId) => {
+            try {
+              const snap = await getDoc(doc(firestorePlatformDb, 'crmQuotations', refId));
+              if (snap.exists()) {
+                fetchedQuotes.push({ id: snap.id, ...snap.data() } as CRMQuotation);
+              }
+            } catch {
+              // Offline/permission fallback handled safely via live props
+            }
+          })
+        );
+
+        const lookupIds = Array.from(
+          new Set([...candidateQuotationRefs, ...fetchedQuotes.map((q) => q.id)])
+        ).slice(0, 10);
+
+        if (lookupIds.length > 0) {
+          try {
+            const paySnap = await getDocs(
+              query(collection(firestorePlatformDb, 'crmPayments'), where('order_id', 'in', lookupIds))
+            );
+            paySnap.forEach((pDoc) => {
+              fetchedCrmPayments.push({ id: pDoc.id, ...pDoc.data() } as CRMPayment);
+            });
+          } catch {
+            // Offline/permission fallback
+          }
+        }
+
+        if (!cancelled) {
+          setRemoteLinkedQuotations(fetchedQuotes);
+          setRemoteLinkedCrmPayments(fetchedCrmPayments);
+        }
+      } catch {
+        // Ignore network/uninitialized errors cleanly
+      }
+    };
+
+    fetchMissing();
+    return () => {
+      cancelled = true;
+    };
+  }, [order.id, candidateQuotationRefs.join('|'), crmQuotations]);
+
+  const mergedCrmQuotations = React.useMemo(() => {
+    const byId = new Map<string, CRMQuotation>();
+    for (const q of crmQuotations || []) {
+      if (q?.id) byId.set(q.id, q);
+    }
+    for (const rq of remoteLinkedQuotations) {
+      if (rq?.id && !byId.has(rq.id)) byId.set(rq.id, rq);
+    }
+    return Array.from(byId.values());
+  }, [crmQuotations, remoteLinkedQuotations]);
+
+  const mergedCrmPayments = React.useMemo(() => {
+    const byId = new Map<string, CRMPayment>();
+    for (const cp of crmPayments || []) {
+      if (cp?.id) byId.set(cp.id, cp);
+    }
+    for (const rcp of remoteLinkedCrmPayments) {
+      if (rcp?.id && !byId.has(rcp.id)) byId.set(rcp.id, rcp);
+    }
+    return Array.from(byId.values());
+  }, [crmPayments, remoteLinkedCrmPayments]);
+
+  const financialSummary = React.useMemo(
+    () =>
+      resolveOrderFinancialSummary({
+        order,
+        allOrders: orders,
+        crmQuotations: mergedCrmQuotations,
+        payments,
+        crmPayments: mergedCrmPayments,
+      }),
+    [order, orders, mergedCrmQuotations, payments, mergedCrmPayments]
+  );
+
+  const hasInvoicedQuotation = financialSummary.isInvoicedQuotation;
+  const linkedInvoicedQuote = financialSummary.invoicedQuotation;
+  const orderPaymentHistory = financialSummary.orderPayments;
+  const existingPayment = orderPaymentHistory[orderPaymentHistory.length - 1];
+  const hasRecordedOrderPayments = orderPaymentHistory.length > 0;
+
   // Payments form states
-  const [totalAmount, setTotalAmount] = React.useState<number>(0);
-  const [advancePaid, setAdvancePaid] = React.useState<number>(0);
+  const [fallbackTotalAmountInput, setFallbackTotalAmountInput] = React.useState<string>('');
+  const [paymentAmountInput, setPaymentAmountInput] = React.useState<string>('');
   const [paymentDate, setPaymentDate] = React.useState<string>(new Date().toISOString().split('T')[0]);
   const [paymentMode, setPaymentMode] = React.useState<'cash' | 'upi' | 'transfer'>('cash');
   const [paymentNotes, setPaymentNotes] = React.useState<string>('');
-  
+
   const [toasts, setToasts] = React.useState<Array<{ id: string; msg: string; type: 'success' | 'error' }>>([]);
 
   const addToast = (msg: string, type: 'success' | 'error' = 'success') => {
@@ -258,42 +378,134 @@ export default function OrderDetailsView({
     }, 4000);
   };
 
-  const existingPayment = payments.find((p) => p.order_id === order.id);
-
   React.useEffect(() => {
-    if (existingPayment) {
-      setTotalAmount(existingPayment.total_amount);
-      setAdvancePaid(existingPayment.advance_paid);
-      setPaymentDate(existingPayment.payment_date);
-      setPaymentMode(existingPayment.payment_mode);
+    if (hasInvoicedQuotation) {
+      if (hasRecordedOrderPayments) {
+        // Historical payments exist: keep them preserved and allow logging a new subsequent payment
+        setPaymentAmountInput('');
+        setPaymentDate(new Date().toISOString().split('T')[0]);
+        setPaymentMode(existingPayment?.payment_mode || 'upi');
+        setPaymentNotes('');
+      } else {
+        setPaymentAmountInput(financialSummary.advancePaid > 0 ? String(financialSummary.advancePaid) : '');
+        setPaymentDate(order.order_date || new Date().toISOString().split('T')[0]);
+        setPaymentMode('upi');
+        setPaymentNotes(
+          linkedInvoicedQuote
+            ? `Advance payment for Quotation Invoice ${linkedInvoicedQuote.id} - ${order.sub_category}`
+            : ''
+        );
+      }
+      return;
+    }
+
+    // Fallback non-invoiced order behavior
+    if (existingPayment && orderPaymentHistory.length === 1) {
+      setFallbackTotalAmountInput(existingPayment.total_amount ? String(existingPayment.total_amount) : '');
+      setPaymentAmountInput(existingPayment.advance_paid ? String(existingPayment.advance_paid) : '');
+      setPaymentDate(existingPayment.payment_date || new Date().toISOString().split('T')[0]);
+      setPaymentMode(existingPayment.payment_mode || 'cash');
       setPaymentNotes(existingPayment.notes || '');
+    } else if (hasRecordedOrderPayments) {
+      setFallbackTotalAmountInput(financialSummary.totalAmount ? String(financialSummary.totalAmount) : '');
+      setPaymentAmountInput('');
+      setPaymentDate(new Date().toISOString().split('T')[0]);
+      setPaymentMode(existingPayment?.payment_mode || 'cash');
+      setPaymentNotes('');
     } else {
-      setTotalAmount(order.total_amount || 0);
-      setAdvancePaid(order.advance_paid || 0);
+      setFallbackTotalAmountInput(order.total_amount ? String(order.total_amount) : '');
+      setPaymentAmountInput(order.advance_paid ? String(order.advance_paid) : '');
       setPaymentDate(order.order_date || new Date().toISOString().split('T')[0]);
       setPaymentMode('cash');
       setPaymentNotes(order.total_amount !== undefined ? 'Prefilled from Detail Order Form details.' : '');
     }
-  }, [existingPayment, order.id, order.total_amount, order.advance_paid, order.order_date]);
+  }, [
+    order.id,
+    hasInvoicedQuotation,
+    financialSummary.totalAmount,
+    financialSummary.advancePaid,
+    hasRecordedOrderPayments,
+    orderPaymentHistory.length,
+    existingPayment?.id,
+    existingPayment?.total_amount,
+    existingPayment?.advance_paid,
+    linkedInvoicedQuote?.id,
+    order.total_amount,
+    order.advance_paid,
+    order.order_date,
+    order.sub_category,
+  ]);
 
-  const balanceDue = Math.max(0, totalAmount - advancePaid);
+  const effectiveTotalAmount = hasInvoicedQuotation
+    ? financialSummary.totalAmount
+    : Math.max(0, Number(fallbackTotalAmountInput) || 0);
+
+  const parsedInputPayment =
+    paymentAmountInput.trim() === '' ? 0 : Math.max(0, Number(paymentAmountInput) || 0);
+
+  const isSubsequentPaymentMode =
+    (hasInvoicedQuotation && hasRecordedOrderPayments) ||
+    (!hasInvoicedQuotation && orderPaymentHistory.length > 1);
+
+  const effectiveTotalReceived = isSubsequentPaymentMode
+    ? financialSummary.advancePaid + parsedInputPayment
+    : parsedInputPayment;
+
+  const balanceDue = Math.max(0, effectiveTotalAmount - effectiveTotalReceived);
+  const currentRecordedReceived = hasRecordedOrderPayments
+    ? financialSummary.advancePaid
+    : financialSummary.advancePaid;
+  const currentRecordedBalanceDue = Math.max(0, effectiveTotalAmount - currentRecordedReceived);
 
   const handleSavePaymentForm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (totalAmount <= 0) {
-      alert('Please enter a total amount greater than zero.');
+    if (effectiveTotalAmount <= 0) {
+      addToast('Total contract/invoice amount must be greater than zero.', 'error');
       return;
     }
 
-    const pid = existingPayment?.id || 'pay_' + Math.random().toString(36).substring(2, 9);
-    
+    if (isSubsequentPaymentMode) {
+      if (parsedInputPayment <= 0) {
+        addToast('Enter a subsequent payment amount greater than zero.', 'error');
+        return;
+      }
+
+      const newPid = `pay_${order.id}_${Date.now().toString(36)}`;
+      const paymentRecord: Payment = {
+        id: newPid,
+        order_id: order.id,
+        total_amount: effectiveTotalAmount,
+        advance_paid: parsedInputPayment,
+        balance_due: Math.max(0, effectiveTotalAmount - (financialSummary.advancePaid + parsedInputPayment)),
+        payment_date: paymentDate || new Date().toISOString().split('T')[0],
+        payment_mode: paymentMode,
+        notes:
+          paymentNotes.trim() ||
+          (linkedInvoicedQuote
+            ? `Subsequent payment for Invoice ${linkedInvoicedQuote.id} - ${order.sub_category}`
+            : `Subsequent payment for Order ${order.article_no}`),
+        created_by: currentUser.id,
+        created_at: new Date().toISOString(),
+      };
+
+      onAddPayment(paymentRecord);
+      setPaymentAmountInput('');
+      setPaymentNotes('');
+      addToast('Subsequent payment logged while preserving prior payment history!', 'success');
+      return;
+    }
+
+    const pid =
+      (!hasInvoicedQuotation && existingPayment?.id) ||
+      `pay_${order.id}`;
+
     const paymentRecord: Payment = {
       id: pid,
       order_id: order.id,
-      total_amount: totalAmount,
-      advance_paid: advancePaid,
-      balance_due: balanceDue,
-      payment_date: paymentDate,
+      total_amount: effectiveTotalAmount,
+      advance_paid: parsedInputPayment,
+      balance_due: Math.max(0, effectiveTotalAmount - parsedInputPayment),
+      payment_date: paymentDate || new Date().toISOString().split('T')[0],
       payment_mode: paymentMode,
       notes: paymentNotes,
       created_by: currentUser.id,
@@ -301,17 +513,7 @@ export default function OrderDetailsView({
     };
 
     onAddPayment(paymentRecord);
-
-    try {
-      const { collection, doc, setDoc } = await import('firebase/firestore');
-      const { db: firestorePlatformDb } = await import('../db/firebase');
-      const pRef = doc(collection(firestorePlatformDb, 'payments'), pid);
-      await setDoc(pRef, paymentRecord);
-      addToast('Payment record updated and secured inside Firestore successfully!', 'success');
-    } catch (err) {
-      console.warn('Firestore write offline fallback:', err);
-      addToast('Payment record saved successfully!', 'success');
-    }
+    addToast('Payment record updated and secured inside Firestore successfully!', 'success');
   };
 
   const isAdmin = currentUser.role === 'admin';
@@ -1808,44 +2010,109 @@ export default function OrderDetailsView({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left panel: Log Payment Form */}
           <div className="lg:col-span-6 bg-white p-6 rounded-2xl border border-stone-200/80 shadow-xs space-y-5">
-            <div className="pb-3 border-b border-stone-100 flex items-center justify-between">
+            <div className="pb-3 border-b border-stone-100 flex items-center justify-between gap-2">
               <div>
                 <h3 className="font-display font-black text-stone-900 text-sm">Log Payment Audit</h3>
                 <p className="text-[10px] text-stone-400 font-mono mt-0.5">Secure payment records on internal ledger</p>
               </div>
               <span className="text-[10px] bg-[#593622]/5 text-[#593622] font-semibold border border-[#593622]/20 px-2.5 py-0.5 rounded-lg font-mono">
-                {existingPayment ? 'EDITING RECORD' : 'NEW CONTRACT'}
+                {hasInvoicedQuotation && linkedInvoicedQuote
+                  ? `SYNCED: ${linkedInvoicedQuote.id}`
+                  : existingPayment
+                  ? 'EDITING RECORD'
+                  : 'NEW CONTRACT'}
               </span>
             </div>
 
             <form onSubmit={handleSavePaymentForm} className="space-y-4 text-xs">
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">Total Amount (₹)</label>
+                  <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">
+                    {hasInvoicedQuotation ? 'Invoice Grand Total (₹)' : 'Total Amount (₹)'}
+                  </label>
                   <input
                     type="number"
                     required
                     min={1}
-                    value={totalAmount || ''}
-                    onChange={(e) => setTotalAmount(Number(e.target.value))}
+                    readOnly={hasInvoicedQuotation}
+                    value={hasInvoicedQuotation ? effectiveTotalAmount : fallbackTotalAmountInput}
+                    onChange={(e) => {
+                      if (!hasInvoicedQuotation) setFallbackTotalAmountInput(e.target.value);
+                    }}
                     placeholder="Enter contract value"
-                    className="w-full p-2.5 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-bold text-stone-900"
+                    className={`w-full p-2.5 border rounded-xl font-bold text-stone-900 focus:outline-none ${
+                      hasInvoicedQuotation
+                        ? 'bg-stone-100 border-stone-200 cursor-not-allowed text-stone-800'
+                        : 'bg-stone-50 border-stone-250 focus:border-[#593622]'
+                    }`}
                   />
+                  {hasInvoicedQuotation && linkedInvoicedQuote && financialSummary.breakdown && (
+                    <p className="mt-1 text-[10px] font-mono text-stone-500">
+                      From {linkedInvoicedQuote.id}
+                      {financialSummary.breakdown.discount > 0
+                        ? ` (Subtotal ₹${financialSummary.breakdown.subtotal.toLocaleString('en-IN')} − Disc ₹${financialSummary.breakdown.discount.toLocaleString('en-IN')})`
+                        : ''}
+                    </p>
+                  )}
                 </div>
 
+                {isSubsequentPaymentMode ? (
+                  <div>
+                    <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">
+                      Advance / Recorded Paid (₹)
+                    </label>
+                    <input
+                      type="text"
+                      readOnly
+                      value={`₹ ${currentRecordedReceived.toLocaleString('en-IN')}`}
+                      className="w-full p-2.5 bg-emerald-50/70 border border-emerald-200 cursor-not-allowed rounded-xl font-bold text-emerald-800"
+                    />
+                    <p className="mt-1 text-[10px] font-mono text-stone-500">
+                      Across {orderPaymentHistory.length} recorded payment{orderPaymentHistory.length > 1 ? 's' : ''}
+                    </p>
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">Advance Paid (₹)</label>
+                    <input
+                      type="number"
+                      required
+                      min={0}
+                      value={paymentAmountInput}
+                      onChange={(e) => setPaymentAmountInput(e.target.value)}
+                      placeholder="Enter paid amount"
+                      className="w-full p-2.5 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-bold text-stone-900"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {isSubsequentPaymentMode && (
                 <div>
-                  <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">Advance Paid (₹)</label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider font-mono">
+                      Record Subsequent Payment (₹)
+                    </label>
+                    {currentRecordedBalanceDue > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setPaymentAmountInput(String(currentRecordedBalanceDue))}
+                        className="text-[10px] font-mono font-bold text-[#593622] hover:underline cursor-pointer"
+                      >
+                        Fill Balance (₹{currentRecordedBalanceDue.toLocaleString('en-IN')})
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="number"
-                    required
                     min={0}
-                    value={advancePaid || ''}
-                    onChange={(e) => setAdvancePaid(Number(e.target.value))}
-                    placeholder="Enter paid amount"
+                    value={paymentAmountInput}
+                    onChange={(e) => setPaymentAmountInput(e.target.value)}
+                    placeholder="Enter new installment / balance payment amount"
                     className="w-full p-2.5 bg-stone-50 border border-stone-250 focus:outline-none focus:border-[#593622] rounded-xl font-bold text-stone-900"
                   />
                 </div>
-              </div>
+              )}
 
               <div>
                 <label className="block text-[11px] font-bold text-stone-600 uppercase tracking-wider mb-1.5 font-mono">Balance Due (Auto-calculated, Read-only)</label>
@@ -1903,7 +2170,7 @@ export default function OrderDetailsView({
                 type="submit"
                 className="w-full bg-[#593622] hover:bg-[#402414] text-white text-xs font-black py-3 rounded-xl shadow-md cursor-pointer transition uppercase tracking-wider flex items-center justify-center gap-2"
               >
-                💾 Secure Payment Log
+                {isSubsequentPaymentMode ? '💾 Log Subsequent Payment' : '💾 Secure Payment Log'}
               </button>
             </form>
           </div>
@@ -1914,13 +2181,16 @@ export default function OrderDetailsView({
               <div className="pb-3 border-b border-dashed border-stone-200 flex justify-between items-center">
                 <div>
                   <strong className="block text-stone-900 text-sm">Bhise'z Workshop Bill</strong>
-                  <span className="text-[10px] text-stone-400 font-mono tracking-widest block font-bold uppercase mt-0.5">Order Ref: {order.article_no}</span>
+                  <span className="text-[10px] text-stone-400 font-mono tracking-widest block font-bold uppercase mt-0.5">
+                    Order Ref: {order.article_no}
+                    {hasInvoicedQuotation && linkedInvoicedQuote ? ` • Invoice: ${linkedInvoicedQuote.id}` : ''}
+                  </span>
                 </div>
-                {balanceDue === 0 && totalAmount > 0 ? (
+                {balanceDue === 0 && effectiveTotalAmount > 0 ? (
                   <span className="h-fit px-3 py-1 rounded bg-green-50 text-green-700 border-2 border-green-300 text-[10px] font-black uppercase font-mono tracking-wider rotate-[-2deg]">
                     ★ FULLY PAID ★
                   </span>
-                ) : totalAmount > 0 && advancePaid > 0 ? (
+                ) : effectiveTotalAmount > 0 && effectiveTotalReceived > 0 ? (
                   <span className="h-fit px-3 py-1 rounded bg-amber-50 text-amber-700 border-2 border-amber-300 text-[10px] font-black uppercase font-mono tracking-wider rotate-[-2deg]">
                     PARTIAL DUES
                   </span>
@@ -1950,13 +2220,39 @@ export default function OrderDetailsView({
                 </div>
 
                 <div className="bg-stone-50 border border-stone-150 rounded-xl p-4 space-y-2 text-xs font-mono">
-                  <div className="flex justify-between text-stone-550 font-semibold">
-                    <span>Base Contract Value:</span>
-                    <span>₹ {totalAmount.toLocaleString('en-IN')}</span>
+                  {hasInvoicedQuotation && financialSummary.breakdown && (
+                    <>
+                      <div className="flex justify-between text-stone-500">
+                        <span>Invoice Subtotal:</span>
+                        <span>₹ {financialSummary.breakdown.subtotal.toLocaleString('en-IN')}</span>
+                      </div>
+                      {financialSummary.breakdown.transportationCharges > 0 && (
+                        <div className="flex justify-between text-stone-500">
+                          <span>Transportation:</span>
+                          <span>+ ₹ {financialSummary.breakdown.transportationCharges.toLocaleString('en-IN')}</span>
+                        </div>
+                      )}
+                      {financialSummary.breakdown.discount > 0 && (
+                        <div className="flex justify-between text-emerald-700">
+                          <span>Invoice Discount:</span>
+                          <span>- ₹ {financialSummary.breakdown.discount.toLocaleString('en-IN')}</span>
+                        </div>
+                      )}
+                      {financialSummary.breakdown.gstAmount > 0 && (
+                        <div className="flex justify-between text-stone-500">
+                          <span>GST ({financialSummary.breakdown.gstPercent}%):</span>
+                          <span>+ ₹ {financialSummary.breakdown.gstAmount.toLocaleString('en-IN')}</span>
+                        </div>
+                      )}
+                    </>
+                  )}
+                  <div className="flex justify-between text-stone-700 font-bold">
+                    <span>{hasInvoicedQuotation ? 'Invoiced Grand Total:' : 'Base Contract Value:'}</span>
+                    <span>₹ {effectiveTotalAmount.toLocaleString('en-IN')}</span>
                   </div>
                   <div className="flex justify-between text-emerald-600 font-bold">
-                    <span>Advance Payment Logged:</span>
-                    <span>- ₹ {advancePaid.toLocaleString('en-IN')}</span>
+                    <span>{hasRecordedOrderPayments ? 'Total Payments Received:' : 'Advance Payment Logged:'}</span>
+                    <span>- ₹ {effectiveTotalReceived.toLocaleString('en-IN')}</span>
                   </div>
                   <div className="h-[1px] bg-stone-200 my-2" />
                   <div className="flex justify-between text-stone-900 font-black text-sm">
@@ -1969,17 +2265,26 @@ export default function OrderDetailsView({
               </div>
             </div>
 
-            {existingPayment ? (
-              <div className="bg-[#fcf8f6] border border-[#593622]/20 rounded-xl p-4 space-y-2 text-stone-700 text-xs">
+            {orderPaymentHistory.length > 0 ? (
+              <div className="bg-[#fcf8f6] border border-[#593622]/20 rounded-xl p-4 space-y-3 text-stone-700 text-xs">
                 <div className="flex justify-between items-center">
-                  <span className="text-[10px] uppercase font-bold tracking-wider font-mono text-stone-400">LEDGER STATEMENT</span>
+                  <span className="text-[10px] uppercase font-bold tracking-wider font-mono text-stone-400">
+                    LEDGER STATEMENT ({orderPaymentHistory.length} TRANSACTION{orderPaymentHistory.length > 1 ? 'S' : ''})
+                  </span>
                   <span className="text-[10px] text-[#593622] font-semibold bg-[#593622]/5 px-2 py-0.5 rounded font-mono">FIRESTORE SECURED</span>
                 </div>
-                <div className="space-y-1 text-[11px] leading-relaxed text-stone-605 text-stone-650">
-                  <p>• Receipt Reference ID: <strong className="font-mono text-stone-900">{existingPayment.id}</strong></p>
-                  <p>• Transacted Mode: <strong className="capitalize text-stone-900">{existingPayment.payment_mode}</strong> on <strong className="font-mono">{formatToDDMMYYYY(existingPayment.payment_date)}</strong></p>
-                  {existingPayment.notes && <p>• Audited Notes: <span className="italic">"{existingPayment.notes}"</span></p>}
-                  <p className="text-[9px] text-stone-400 font-mono text-right mt-1.5">Last verified on {formatToDDMMYYYY(existingPayment.created_at)} {new Date(existingPayment.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</p>
+                <div className="space-y-2.5 divide-y divide-[#593622]/10">
+                  {orderPaymentHistory.map((payEntry) => (
+                    <div key={payEntry.id} className="pt-2 first:pt-0 space-y-1 text-[11px] leading-relaxed text-stone-650">
+                      <div className="flex items-center justify-between gap-2">
+                        <span>• Receipt ID: <strong className="font-mono text-stone-900">{payEntry.id}</strong></span>
+                        <strong className="font-mono text-emerald-700">₹ {(Number(payEntry.advance_paid) || 0).toLocaleString('en-IN')}</strong>
+                      </div>
+                      <p>• Transacted Mode: <strong className="capitalize text-stone-900">{payEntry.payment_mode}</strong> on <strong className="font-mono">{formatToDDMMYYYY(payEntry.payment_date)}</strong></p>
+                      {payEntry.notes && <p>• Audited Notes: <span className="italic">"{payEntry.notes}"</span></p>}
+                      <p className="text-[9px] text-stone-400 font-mono text-right">Recorded on {formatToDDMMYYYY(payEntry.created_at)} {new Date(payEntry.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</p>
+                    </div>
+                  ))}
                 </div>
               </div>
             ) : (

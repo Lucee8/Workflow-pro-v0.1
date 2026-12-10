@@ -82,6 +82,7 @@ import {
   formatMinutesToHHMM,
   jobBelongsToOperator,
   sumCNCJobMachiningMinutesInRange,
+  sanitizeCNCJobForFirestore,
 } from './cncHelpers';
 
 // Duration conversion and display helpers for CNC Jobs
@@ -409,7 +410,7 @@ export default function CNCWorkshopTab({
     completion_time_minutes: 0,
     completion_time_value: 0,
     completion_time_unit: 'Minutes',
-    amount: 1850,
+    amount: undefined,
     status: 'In Progress',
     operator_id: isOperator ? currentUser.id : (activeOperators[0]?.id || ''),
     operator_name: isOperator ? currentUser.name : (activeOperators[0]?.name || currentUser.name || 'Swapnil'),
@@ -422,6 +423,7 @@ export default function CNCWorkshopTab({
     design_file: '',
     notes: '3D relief floral mandir jaali carving on 1.25" seasoned Teak wood. Feed rate 2800 mm/min, spindle 18000 RPM with 2mm taper bit.',
   });
+  const [amountInput, setAmountInput] = useState<string>('');
 
   // CNC Program File (.dxf / .nc) Upload States
   const [stagedProgramFiles, setStagedProgramFiles] = useState<CNCProgramFile[]>([]);
@@ -1231,6 +1233,8 @@ export default function CNCWorkshopTab({
       setCustomMaterial(parsedMat.customMaterial);
       setSelectedOrderForJob(order);
       setEditingJob(null);
+      const confirmedOrderAmount = isOperator ? 0 : resolveConfirmedOrderCNCAmount(order, 0);
+      setAmountInput(confirmedOrderAmount > 0 ? String(confirmedOrderAmount) : '');
       setJobFormData({
         id: newJobId,
         job_number: order.article_no || '',
@@ -1249,7 +1253,7 @@ export default function CNCWorkshopTab({
         completion_time_minutes: order.cnc_duration_minutes || 0,
         completion_time_value: order.cnc_duration_minutes || 0,
         completion_time_unit: 'Minutes',
-        amount: isOperator ? 0 : resolveConfirmedOrderCNCAmount(order, 1850),
+        amount: confirmedOrderAmount > 0 ? confirmedOrderAmount : undefined,
         status: 'In Progress',
         operator_id: defaultOp.id,
         operator_name: defaultOp.name,
@@ -1276,6 +1280,7 @@ export default function CNCWorkshopTab({
       currentUploadTaskRef.current = null;
       replacingPreviousFileRef.current = null;
       if (fileInputRef.current) fileInputRef.current.value = '';
+      setAmountInput('');
       setJobFormData({
         id: newJobId,
         job_number: '',
@@ -1293,7 +1298,7 @@ export default function CNCWorkshopTab({
         completion_time_minutes: 0,
         completion_time_value: 0,
         completion_time_unit: 'Minutes',
-        amount: isOperator ? 0 : 1850,
+        amount: undefined,
         status: 'In Progress',
         operator_id: defaultOp.id,
         operator_name: defaultOp.name,
@@ -1384,6 +1389,11 @@ export default function CNCWorkshopTab({
     const resolvedStoragePath = job.storagePath || '';
 
     setStatusOverrideReason('');
+    setAmountInput(
+      job.amount !== undefined && job.amount !== null && Number.isFinite(Number(job.amount))
+        ? String(job.amount)
+        : ''
+    );
 
     setJobFormData({
       ...job,
@@ -1405,7 +1415,7 @@ export default function CNCWorkshopTab({
       completion_time_value: compVal,
       completion_time_unit: compUnit,
       material: job.material || 'Teak Wood',
-      amount: job.amount || 0,
+      amount: job.amount,
       operator_id: resolvedOperatorId,
       operator_name: resolvedOperatorName,
       start_time: job.start_time || '',
@@ -1674,13 +1684,18 @@ export default function CNCWorkshopTab({
           });
           return;
         }
-        await onSaveJob({
-          ...job,
-          status: 'Completed',
-          completion_date: job.completion_date || istToday,
-          completed_at: job.completed_at || nowIso,
-          updated_at: nowIso,
-        });
+        await onSaveJob(
+          sanitizeCNCJobForFirestore({
+            ...job,
+            status: 'Completed',
+            completion_date: toISTDateYMD(job.completion_date) || istToday,
+            completed_at:
+              typeof job.completed_at === 'string' && job.completed_at.trim()
+                ? job.completed_at.trim()
+                : nowIso,
+            updated_at: nowIso,
+          } as CNCJob & Record<string, unknown>)
+        );
       }
 
       if (order) {
@@ -1689,13 +1704,18 @@ export default function CNCWorkshopTab({
             activeAllCncJobs.find((j) => j.id === order.cnc_job_id) ||
             activeAllCncJobs.find((j) => j.order_id === order.id);
           if (linkedJob) {
-            await onSaveJob({
-              ...linkedJob,
-              status: 'Completed',
-              completion_date: linkedJob.completion_date || istToday,
-              completed_at: linkedJob.completed_at || nowIso,
-              updated_at: nowIso,
-            });
+            await onSaveJob(
+              sanitizeCNCJobForFirestore({
+                ...linkedJob,
+                status: 'Completed',
+                completion_date: toISTDateYMD(linkedJob.completion_date) || istToday,
+                completed_at:
+                  typeof linkedJob.completed_at === 'string' && linkedJob.completed_at.trim()
+                    ? linkedJob.completed_at.trim()
+                    : nowIso,
+                updated_at: nowIso,
+              } as CNCJob & Record<string, unknown>)
+            );
           }
         }
         const updatedOrder: Order = {
@@ -1820,9 +1840,19 @@ export default function CNCWorkshopTab({
     }
 
     // Enforce RBAC job amount modification rules (Operators cannot modify amounts)
+    const trimmedAmountInput = amountInput.trim();
+    let parsedSubmittedAmount = 0;
+    if (!isOperator && trimmedAmountInput !== '') {
+      const numericAmount = Number(trimmedAmountInput);
+      if (!Number.isFinite(numericAmount) || numericAmount < 0) {
+        setJobFormError('Please enter a valid non-negative Amount (₹).');
+        return;
+      }
+      parsedSubmittedAmount = numericAmount;
+    }
     const requestedAmount = isOperator
       ? Number(editingJob?.amount || 0)
-      : Math.max(0, Number(jobFormData.amount) || 0);
+      : parsedSubmittedAmount;
     if (editingJob && !isOperator) {
       const existingAmt = Number(editingJob.amount || 0);
       if (requestedAmount !== existingAmt) {
@@ -5945,13 +5975,21 @@ export default function CNCWorkshopTab({
                       <div className="relative">
                         <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 font-bold text-xs">₹</span>
                         <input
-                          type="number"
-                          min="0"
+                          type="text"
+                          inputMode="decimal"
                           disabled={!amtPerm.allowed}
                           title={!amtPerm.allowed ? amtPerm.reason : undefined}
-                          value={jobFormData.amount ?? ''}
-                          onChange={(e) => setJobFormData({ ...jobFormData, amount: Number(e.target.value) })}
-                          placeholder="0"
+                          value={amountInput}
+                          onChange={(e) => {
+                            const nextValue = e.target.value;
+                            if (nextValue === '') {
+                              setAmountInput('');
+                              return;
+                            }
+                            if (/^\d*(\.\d*)?$/.test(nextValue)) {
+                              setAmountInput(nextValue);
+                            }
+                          }}
                           className={`w-full pl-8 pr-3.5 py-2.5 border border-stone-200 rounded-xl text-xs font-bold focus:outline-none focus:ring-1 focus:ring-teal-700 focus:border-teal-700 shadow-2xs ${
                             !amtPerm.allowed
                               ? 'bg-stone-100 text-stone-500 cursor-not-allowed'

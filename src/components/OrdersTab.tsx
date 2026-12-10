@@ -9,12 +9,14 @@ import {
   User,
   Customer,
   CRMCustomer,
+  CRMPayment,
   CRMQuotation,
   StatusLog,
   Payment,
   normalizeStage,
 } from '../types';
 import { formatToDDMMYYYY } from '../utils';
+import { resolveOrderFinancialSummary } from './orderQuotationHelpers';
 import { recordClientTelemetryActivity } from '../db/firebaseService';
 import { auth } from '../db/firebase';
 import {
@@ -86,6 +88,7 @@ export interface OrdersTabProps {
   statusLogs?: StatusLog[];
   crmQuotations?: CRMQuotation[];
   crmCustomers?: CRMCustomer[];
+  crmPayments?: CRMPayment[];
   currentUser?: User | null;
   onViewOrder: (orderId: string) => void;
   onUpdateOrder?: (updatedOrder: Order, newLog?: StatusLog) => void;
@@ -117,6 +120,7 @@ export default function OrdersTab({
   statusLogs = [],
   crmQuotations = [],
   crmCustomers = [],
+  crmPayments = [],
   currentUser = null,
   onViewOrder,
   onUpdateOrder,
@@ -203,9 +207,10 @@ export default function OrdersTab({
       crmQuotations,
       payments,
       users,
-      statusLogs
+      statusLogs,
+      crmPayments
     );
-  }, [activeOrder, orders, customers, crmCustomers, crmQuotations, payments, users, statusLogs]);
+  }, [activeOrder, orders, customers, crmCustomers, crmQuotations, payments, users, statusLogs, crmPayments]);
 
   // Craftsmen list for dropdown filter
   const craftsmenList = React.useMemo(
@@ -270,7 +275,7 @@ export default function OrdersTab({
         ? orders.filter((o) => selectedOrderIds.includes(o.id))
         : filteredOrders;
 
-    const csv = buildOrdersCSV(targetOrders, customers, crmCustomers, users, payments);
+    const csv = buildOrdersCSV(targetOrders, customers, crmCustomers, users, payments, crmQuotations, crmPayments, orders);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1137,11 +1142,16 @@ export default function OrdersTab({
 
                                   <td className="py-3 px-2.5 align-top whitespace-nowrap">
                                     {(() => {
-                                      const totalAmt = pay ? Number(pay.total_amount) : Number(order.total_amount) || 0;
-                                      const bal = pay
-                                        ? Number(pay.balance_due)
-                                        : Math.max(0, totalAmt - (Number(order.advance_paid) || 0));
-                                      if (!pay && totalAmt === 0) {
+                                      const fin = resolveOrderFinancialSummary({
+                                        order,
+                                        allOrders: orders,
+                                        crmQuotations,
+                                        payments,
+                                        crmPayments,
+                                      });
+                                      const totalAmt = fin.totalAmount;
+                                      const bal = fin.balanceDue;
+                                      if (!fin.isInvoicedQuotation && !pay && totalAmt === 0) {
                                         return (
                                           <span className="px-2 py-0.5 rounded bg-stone-100 border border-stone-200 text-stone-500 font-mono font-bold text-[10px] uppercase">
                                             Unpaid
@@ -1153,6 +1163,18 @@ export default function OrdersTab({
                                           <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-mono font-bold text-[10px] uppercase">
                                             Paid
                                           </span>
+                                        );
+                                      }
+                                      if (fin.advancePaid <= 0 && totalAmt > 0) {
+                                        return (
+                                          <div>
+                                            <span className="px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 font-mono font-bold text-[10px] uppercase">
+                                              Unpaid
+                                            </span>
+                                            <div className="text-[10px] font-mono text-stone-500 mt-0.5 tabular-nums">
+                                              Due {formatCurrencyINR(bal)}
+                                            </div>
+                                          </div>
                                         );
                                       }
                                       return (

@@ -35,6 +35,11 @@ import {
 } from './crmCustomerDateFilter';
 import { recordClientTelemetryActivity } from '../db/firebaseService';
 import { auth } from '../db/firebase';
+import {
+  getQuotationBreakdown,
+  resolveOrderFinancialSummary,
+  buildOrderQuotationAccessSummary,
+} from './orderQuotationHelpers';
 import { 
   User, 
   CRMCustomer, 
@@ -651,8 +656,16 @@ export default function CRMTab({
     if (!viewingEstimateQuote) return;
     const activeQ = db.crmQuotations?.find(q => q.id === viewingEstimateQuote.id) || viewingEstimateQuote;
     const quoteDisplayId = activeQ.id.startsWith('QT-') ? activeQ.id : `QT-${activeQ.id}`;
-    const receivedAmt = Math.max(0, activeQ.received_amount || 0);
-    const balanceAmt = Math.max(0, activeQ.totalAmount - receivedAmt);
+    const enrichedQ = enrichQuotationRecord(
+      activeQ,
+      db.crmCustomers || [],
+      db.customers || [],
+      db.orders || [],
+      db.payments || [],
+      db.crmPayments || []
+    );
+    const receivedAmt = enrichedQ.receivedAmount;
+    const balanceAmt = enrichedQ.balanceAmount;
 
     const upiString = buildUPIPaymentString({
       amount: balanceAmt,
@@ -1893,10 +1906,40 @@ export default function CRMTab({
       const orderPayments = (db.payments || []).filter(p => orderIdSet.has(p.order_id));
       const custCrmPayments = (db.crmPayments || []).filter(cp => cp.customer_id === cust.id);
 
-      // Exact preserved VIP calculation rules
-      const totalRevenue = orderPayments.reduce((sum, p) => sum + (Number(p.total_amount) || 0), 0);
-      const balanceDue = orderPayments.reduce((sum, p) => sum + (Number(p.balance_due) || 0), 0);
-      const hasPendingPayment = orderPayments.some(p => (Number(p.balance_due) || 0) > 0);
+      // Authoritative revenue & balance from single source of truth (linked Invoiced Quotation when present)
+      let totalRevenue = 0;
+      let balanceDue = 0;
+      custOrders.forEach(ord => {
+        const fin = resolveOrderFinancialSummary({
+          order: ord,
+          allOrders: db.orders || [],
+          crmQuotations: db.crmQuotations || [],
+          payments: db.payments || [],
+          crmPayments: db.crmPayments || [],
+        });
+        totalRevenue += fin.totalAmount;
+        balanceDue += fin.balanceDue;
+      });
+      // Also include any unconverted invoiced quotes for this customer
+      custQuotes.forEach(q => {
+        const statusUpper = String(q.status || '').trim().toUpperCase();
+        const isInv = statusUpper === 'INVOICED' || (Number(q.received_amount) || 0) > 0;
+        if (!isInv) return;
+        const qEnriched = enrichQuotationRecord(
+          q,
+          db.crmCustomers || [],
+          db.customers || [],
+          db.orders || [],
+          db.payments || [],
+          db.crmPayments || []
+        );
+        if (qEnriched.linkedOrders.length === 0) {
+          totalRevenue += qEnriched.totalAmount;
+          balanceDue += qEnriched.balanceAmount;
+        }
+      });
+
+      const hasPendingPayment = balanceDue > 0;
       const hasAnyPayment = orderPayments.length > 0 || custCrmPayments.length > 0;
       const isRepeat = orderCount > 1;
       const isVip = orderCount >= 2 || totalRevenue > 200000;
@@ -3229,7 +3272,7 @@ export default function CRMTab({
                               <Cell key={`cell-${index}`} fill={entry.color} />
                             ))}
                           </Pie>
-                          <Tooltip formatter={(val) => [`${val ?? 0} lead(s)`, 'Count']} />
+                          <Tooltip formatter={(val: number) => [`${val} lead(s)`, 'Count']} />
                         </PieChart>
                       </ResponsiveContainer>
                     </div>
@@ -3352,7 +3395,7 @@ export default function CRMTab({
                   <BarChart data={revenueTrendData}>
                     <XAxis dataKey="name" fontSize={10} tickLine={false} />
                     <YAxis fontSize={10} tickLine={false} />
-                    <Tooltip formatter={(value) => `₹${typeof value === 'number' ? value.toLocaleString() : String(value ?? 0)}`} />
+                    <Tooltip formatter={(value) => `₹${value.toLocaleString()}`} />
                     <Bar dataKey="revenue" fill="#d97706" radius={[4, 4, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
@@ -4702,10 +4745,50 @@ export default function CRMTab({
 
                         {selectedCustPayments.length > 0 ? (
                           selectedCustPayments.map(pay => {
-                            const advPaid = pay.advance_paid ?? 0;
-                            const totAmt = pay.total_amount ?? 1;
-                            const balDue = pay.balance_due ?? 0;
-                            const pct = Math.round((advPaid / totAmt) * 100);
+                            const matchedQuote = (db.crmQuotations || []).find(
+                              q =>
+                                pay.id === `pay_${q.id}` ||
+                                pay.order_id === q.id ||
+                                (Boolean(pay.order_id) &&
+                                  (db.orders || []).some(
+                                    o =>
+                                      o.id === pay.order_id &&
+                                      (o.quotation_ref === q.id || o.parent_order_id === q.id)
+                                  ))
+                            );
+                            let totAmt = Number(pay.total_amount) || 0;
+                            let advPaid = Number(pay.advance_paid) || 0;
+                            let balDue = Number(pay.balance_due) || 0;
+
+                            if (matchedQuote) {
+                              const summary = buildOrderQuotationAccessSummary(
+                                matchedQuote,
+                                (db.orders || []).find(o => o.quotation_ref === matchedQuote.id || o.parent_order_id === matchedQuote.id || o.id === pay.order_id) ||
+                                  ({ id: pay.order_id || matchedQuote.id, customer_id: pay.customer_id } as Order),
+                                db.orders || [],
+                                db.crmPayments || [],
+                                db.payments || []
+                              );
+                              totAmt = summary.invoiceAmount;
+                              advPaid = summary.receivedAmount;
+                              balDue = summary.balanceAmount;
+                            } else {
+                              const matchedOrder = (db.orders || []).find(o => o.id === pay.order_id);
+                              if (matchedOrder) {
+                                const ordFin = resolveOrderFinancialSummary({
+                                  order: matchedOrder,
+                                  allOrders: db.orders || [],
+                                  crmQuotations: db.crmQuotations || [],
+                                  payments: db.payments || [],
+                                  crmPayments: db.crmPayments || [],
+                                });
+                                totAmt = ordFin.totalAmount;
+                                advPaid = ordFin.advancePaid;
+                                balDue = ordFin.balanceDue;
+                              }
+                            }
+
+                            const pct = totAmt > 0 ? Math.min(100, Math.round((advPaid / totAmt) * 100)) : 0;
                             return (
                               <div key={pay.id} className="space-y-2">
                                 <div className="flex justify-between items-center text-xs">
@@ -4714,7 +4797,7 @@ export default function CRMTab({
                                     <span className="text-[10px] font-mono text-stone-400">Order Ref: {pay.order_id || 'Not assigned'}</span>
                                   </div>
                                   <span className="text-emerald-600 font-mono font-bold text-sm">
-                                    ₹{advPaid.toLocaleString('en-IN')} / ₹{(pay.total_amount ?? 0).toLocaleString('en-IN')}
+                                    ₹{advPaid.toLocaleString('en-IN')} / ₹{totAmt.toLocaleString('en-IN')}
                                   </span>
                                 </div>
 
@@ -7592,10 +7675,19 @@ export default function CRMTab({
         };
 
         const quoteDisplayId = activeQuote.id.startsWith('QT-') ? activeQuote.id : `QT-${activeQuote.id}`;
-        const isInvoice = (activeQuote.received_amount || 0) > 0;
+        const enrichedEstimate = enrichQuotationRecord(
+          activeQuote,
+          db.crmCustomers || [],
+          db.customers || [],
+          db.orders || [],
+          db.payments || [],
+          db.crmPayments || []
+        );
+        const receivedAmt = enrichedEstimate.receivedAmount;
+        const isInvoice = enrichedEstimate.isInvoiced || receivedAmt > 0;
         const docTitle = isInvoice ? 'Invoice' : 'Estimate';
-        const receivedAmt = Math.max(0, activeQuote.received_amount || 0);
-        const balanceAmt = Math.max(0, activeQuote.totalAmount - receivedAmt);
+        const quoteBreakdown = getQuotationBreakdown(activeQuote);
+        const balanceAmt = Math.max(0, quoteBreakdown.grandTotal - receivedAmt);
 
         const upiPaymentString = buildUPIPaymentString({
           amount: balanceAmt,

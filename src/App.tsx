@@ -7,6 +7,7 @@ import React from 'react';
 import { motion } from 'motion/react';
 import { loadState, saveState, AppState, resequenceCRMCustomersInState, generateArticleNumber } from './db/store';
 import { User, Customer, Order, StatusLog, Payment, CRMCustomer, CRMQuotation, CRMFollowUp, CRMPayment, CRMNote, CRMAttachment, CRMTimelineEvent, AuditLog, normalizeStage, CNCJob, CNCTool } from './types';
+import { allocateQuotationGrandTotalAcrossItems } from './components/orderQuotationHelpers';
 import {
   authenticateFirebase,
   isDatabasePopulated,
@@ -62,6 +63,9 @@ import { isAdminRole, isOperatorRole } from './components/cncHelpers';
 import LoginScreen from './components/LoginScreen';
 import Sidebar from './components/Sidebar';
 import { hasPermission, getDefaultTabForRole, getRoleDisplayName, canMoveModuleRecordToTrash } from './permissions';
+import { HardwarePermissionsMap } from './types';
+import { subscribeMyHardwarePermissions } from './db/hardwarePermissionService';
+import { createEmptyHardwarePermissions, hasAnyHardwareViewCapability } from './components/hardwarePermissions';
 import { usePreventNumberInputScroll } from './hooks/usePreventNumberInputScroll';
 
 // Lazy-loaded feature tabs, detail views & modals for code-splitting
@@ -76,6 +80,7 @@ const WorkerDashboard = React.lazy(() => import('./components/WorkerDashboard'))
 const CustomersTab = React.lazy(() => import('./components/CustomersTab'));
 const DetailOrderFormTab = React.lazy(() => import('./components/DetailOrderFormTab'));
 const MaterialRequirementPlanning = React.lazy(() => import('./components/MaterialRequirementPlanning'));
+const HardwareManagementModule = React.lazy(() => import('./components/hardware/HardwareManagementModule'));
 const CRMTab = React.lazy(() => import('./components/CRMTab'));
 const CNCWorkshopTab = React.lazy(() => import('./components/CNCWorkshopTab'));
 const CloudSyncModal = React.lazy(() => import('./components/CloudSyncModal'));
@@ -141,6 +146,50 @@ export default function App() {
   const [firebaseSeeding, setFirebaseSeeding] = React.useState<boolean>(false);
   const [isCloudSyncOpen, setIsCloudSyncOpen] = React.useState<boolean>(false);
   const [isDeletingOrderId, setIsDeletingOrderId] = React.useState<string | null>(null);
+
+  // Stage 4: Independent Hardware Permissions subscription (always fail-closed default deny)
+  const [hardwarePermissions, setHardwarePermissions] = React.useState<HardwarePermissionsMap>(() =>
+    createEmptyHardwarePermissions()
+  );
+  const [hardwareIsSuperAdmin, setHardwareIsSuperAdmin] = React.useState<boolean>(false);
+  const [hardwarePermissionsLoaded, setHardwarePermissionsLoaded] = React.useState<boolean>(false);
+
+  React.useEffect(() => {
+    if (!currentUser) {
+      setHardwarePermissions(createEmptyHardwarePermissions());
+      setHardwareIsSuperAdmin(false);
+      setHardwarePermissionsLoaded(true);
+      return;
+    }
+
+    setHardwarePermissionsLoaded(false);
+    const unsub = subscribeMyHardwarePermissions(
+      (snap) => {
+        setHardwarePermissions(snap.permissions);
+        setHardwareIsSuperAdmin(snap.isVerifiedSuperAdmin);
+        setHardwarePermissionsLoaded(true);
+      },
+      () => {
+        setHardwarePermissions(createEmptyHardwarePermissions());
+        setHardwareIsSuperAdmin(false);
+        setHardwarePermissionsLoaded(true);
+      }
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [currentUser?.id]);
+
+  const canAccessTab = React.useCallback(
+    (role: User['role'], tab: string) => {
+      if (tab === 'hardware') {
+        return hardwareIsSuperAdmin || hasAnyHardwareViewCapability(hardwarePermissions);
+      }
+      return hasPermission(role, tab);
+    },
+    [hardwareIsSuperAdmin, hardwarePermissions]
+  );
 
   // Sync with Firestore asynchronously on user authentication lifecycle & role scope
   React.useEffect(() => {
@@ -254,6 +303,8 @@ export default function App() {
         woodmanagement: 'wood_management',
         wood: 'wood_management',
         mrp: 'mrp',
+        hardware: 'hardware',
+        hardwaremanagement: 'hardware',
         users: 'users',
         settings: 'settings',
         crm: 'crm',
@@ -268,7 +319,9 @@ export default function App() {
       const targetTab = tabMap[rawPath];
       if (targetTab) {
         if (currentUser) {
-          if (hasPermission(currentUser.role, targetTab)) {
+          if (targetTab === 'hardware' && !hardwarePermissionsLoaded) {
+            setCurrentTab(targetTab);
+          } else if (canAccessTab(currentUser.role, targetTab)) {
             setCurrentTab(targetTab);
           } else {
             console.warn(`Direct URL access to ${targetTab} blocked for role ${currentUser.role}`);
@@ -282,7 +335,7 @@ export default function App() {
     handlePathname();
     window.addEventListener('popstate', handlePathname);
     return () => window.removeEventListener('popstate', handlePathname);
-  }, [currentUser]);
+  }, [currentUser, hardwarePermissionsLoaded, canAccessTab]);
 
   const lastDeniedTabRef = React.useRef<string | null>(null);
   const logAccessDeniedTelemetry = React.useCallback(
@@ -305,7 +358,10 @@ export default function App() {
   // Enforce route-level and tab-level access control on any state change
   React.useEffect(() => {
     if (currentUser) {
-      if (!hasPermission(currentUser.role, currentTab)) {
+      if (currentTab === 'hardware' && !hardwarePermissionsLoaded) {
+        return;
+      }
+      if (!canAccessTab(currentUser.role, currentTab)) {
         console.warn(`Unauthorized tab access '${currentTab}' for role '${currentUser.role}'. Enforcing redirect.`);
         const denialKey = `${currentUser.id}:${currentTab}`;
         if (lastDeniedTabRef.current !== denialKey) {
@@ -332,7 +388,7 @@ export default function App() {
         window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
       }
     }
-  }, [currentUser, currentTab, logAccessDeniedTelemetry]);
+  }, [currentUser, currentTab, hardwarePermissionsLoaded, canAccessTab, logAccessDeniedTelemetry]);
 
   // Save database shifts on mutations
   const updateDbState = (newDb: AppState) => {
@@ -409,7 +465,11 @@ export default function App() {
         ? new URLSearchParams(window.location.search).get('tab')
         : null;
     const defaultTab = getDefaultTabForRole(updatedUser.role);
-    setCurrentTab(urlTab && hasPermission(updatedUser.role, urlTab) ? urlTab : defaultTab);
+    setCurrentTab(
+      urlTab === 'hardware' || (urlTab && hasPermission(updatedUser.role, urlTab))
+        ? urlTab
+        : defaultTab
+    );
   };
 
   const handleLogout = () => {
@@ -619,7 +679,7 @@ export default function App() {
   };
 
   const handleAddPayment = (payment: Payment) => {
-    const existsIdx = db.payments.findIndex(p => p.id === payment.id || p.order_id === payment.order_id);
+    const existsIdx = db.payments.findIndex(p => p.id === payment.id);
     let updatedPayments = [...db.payments];
     if (existsIdx > -1) {
       updatedPayments[existsIdx] = payment;
@@ -866,9 +926,14 @@ export default function App() {
         saveCRMCustomerToFirebase(freshCrmCustomers[crmCustIdx], currentUser).catch(err => console.error("CRM Customer save failed:", err));
       }
 
+      const allocatedItemTotals = allocateQuotationGrandTotalAcrossItems(sanitizedQuote);
+
       sanitizedQuote.items.forEach((item, idx) => {
-        const itemTotal = Number(item.totalAmount) || (Number(item.quantity || 1) * Number(item.unitPrice || 0));
-        
+        const itemTotal =
+          allocatedItemTotals[idx] !== undefined
+            ? allocatedItemTotals[idx]
+            : Math.max(0, grandTotal);
+
         let itemAdvance = 0;
         if (receivedAmt >= grandTotal && grandTotal > 0) {
           itemAdvance = itemTotal; // PAID
@@ -890,8 +955,16 @@ export default function App() {
         });
 
         if (existingOrderIndex >= 0) {
-          // Update existing order while preserving assigned carpenter/progress if active
+          // Update existing order while preserving assigned carpenter/progress and historical payment transactions
           const existing = freshOrders[existingOrderIndex];
+          const existingOrderPayments = freshPayments.filter(p => p.order_id === existing.id);
+          const recordedOrderPaidSum = existingOrderPayments.reduce(
+            (sum, p) => sum + Math.max(0, Number(p.advance_paid) || 0),
+            0
+          );
+          const effectiveOrderAdvance =
+            existingOrderPayments.length > 0 ? recordedOrderPaidSum : itemAdvance;
+
           const updatedOrder: Order = {
             ...existing,
             parent_order_id: sanitizedQuote.id,
@@ -904,33 +977,31 @@ export default function App() {
             no_of_units: Math.max(1, Number(item.quantity) || existing.no_of_units || 1),
             delivery_date: sanitizedQuote.validUntil || existing.delivery_date,
             total_amount: itemTotal,
-            advance_paid: itemAdvance,
+            advance_paid: effectiveOrderAdvance,
             special_notes: `Quotation Ref: ${sanitizedQuote.id} | Product: ${item.furnitureItem}`,
             updated_at: new Date().toISOString(),
           };
           freshOrders[existingOrderIndex] = updatedOrder;
           saveOrderToFirebase(updatedOrder, { actor: currentUser }).catch(err => console.error("Order update failed:", err));
 
-          // Sync payment record
-          const existingPayIdx = freshPayments.findIndex(p => p.order_id === updatedOrder.id);
-          const paymentRecord: Payment = {
-            id: existingPayIdx >= 0 ? freshPayments[existingPayIdx].id : `pay_${updatedOrder.id}`,
-            order_id: updatedOrder.id,
-            total_amount: itemTotal,
-            advance_paid: itemAdvance,
-            balance_due: itemBalance,
-            payment_date: sanitizedQuote.created_at ? sanitizedQuote.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
-            payment_mode: 'upi',
-            notes: `Payment for Quotation Invoice ${sanitizedQuote.id} - ${item.furnitureItem}`,
-            created_by: currentUser?.id || 'admin',
-            created_at: existingPayIdx >= 0 ? (freshPayments[existingPayIdx].created_at || new Date().toISOString()) : new Date().toISOString(),
-          };
-          if (existingPayIdx >= 0) {
-            freshPayments[existingPayIdx] = paymentRecord;
-          } else {
+          // Preserve actual recorded historical payment transactions without rewriting or reducing them.
+          // Only create an initial payment log if none exist yet for this order and invoice advance > 0.
+          if (existingOrderPayments.length === 0 && (isInvoice || itemAdvance > 0)) {
+            const paymentRecord: Payment = {
+              id: `pay_${updatedOrder.id}`,
+              order_id: updatedOrder.id,
+              total_amount: itemTotal,
+              advance_paid: itemAdvance,
+              balance_due: itemBalance,
+              payment_date: sanitizedQuote.created_at ? sanitizedQuote.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
+              payment_mode: 'upi',
+              notes: `Payment for Quotation Invoice ${sanitizedQuote.id} - ${item.furnitureItem}`,
+              created_by: currentUser?.id || 'admin',
+              created_at: new Date().toISOString(),
+            };
             freshPayments = [paymentRecord, ...freshPayments];
+            savePaymentToFirebase(paymentRecord, currentUser).catch(err => console.error("Payment save failed:", err));
           }
-          savePaymentToFirebase(paymentRecord, currentUser).catch(err => console.error("Payment save failed:", err));
         } else {
           // Create new order
           const orderId = sanitizedQuote.items.length > 1
@@ -1025,18 +1096,22 @@ export default function App() {
         }
       });
 
-      // Update CRM payments ledger
+      // Sync CRM payments ledger using latest quotation Grand Total without ever reducing recorded payments
       const existingCrmPayIdx = freshCrmPayments.findIndex(cp => cp.order_id === sanitizedQuote.id || cp.id === `pay_${sanitizedQuote.id}`);
+      const existingCrmPaid = existingCrmPayIdx >= 0 ? Math.max(0, Number(freshCrmPayments[existingCrmPayIdx].advance_paid) || 0) : 0;
+      const syncedCrmAdvance = Math.max(existingCrmPaid, receivedAmt);
       const crmPaymentRecord: CRMPayment = {
         id: existingCrmPayIdx >= 0 ? freshCrmPayments[existingCrmPayIdx].id : `pay_${sanitizedQuote.id}`,
         customer_id: sanitizedQuote.customer_id,
         order_id: sanitizedQuote.id,
         total_amount: grandTotal,
-        advance_paid: receivedAmt,
-        balance_due: Math.max(0, grandTotal - receivedAmt),
-        pending_amount: Math.max(0, grandTotal - receivedAmt),
-        payment_method: 'UPI',
-        payment_date: sanitizedQuote.created_at ? sanitizedQuote.created_at.split('T')[0] : new Date().toISOString().split('T')[0],
+        advance_paid: syncedCrmAdvance,
+        balance_due: Math.max(0, grandTotal - syncedCrmAdvance),
+        pending_amount: Math.max(0, grandTotal - syncedCrmAdvance),
+        payment_method: existingCrmPayIdx >= 0 ? (freshCrmPayments[existingCrmPayIdx].payment_method || 'UPI') : 'UPI',
+        payment_date: existingCrmPayIdx >= 0
+          ? (freshCrmPayments[existingCrmPayIdx].payment_date || new Date().toISOString().split('T')[0])
+          : (sanitizedQuote.created_at ? sanitizedQuote.created_at.split('T')[0] : new Date().toISOString().split('T')[0]),
       };
       if (existingCrmPayIdx >= 0) {
         freshCrmPayments[existingCrmPayIdx] = crmPaymentRecord;
@@ -1472,6 +1547,8 @@ export default function App() {
           }}
           onLogout={handleLogout}
           notificationsCount={db.orders.filter(o => normalizeStage(o.current_status || (o as any).stage) === 'Pending').length}
+          hardwarePermissions={hardwarePermissions}
+          hardwareIsSuperAdmin={hardwareIsSuperAdmin}
         />
 
         {/* Dynamic Inner Application Page Canvas */}
@@ -1559,6 +1636,7 @@ export default function App() {
                 statusLogs={db.statusLogs}
                 crmQuotations={db.crmQuotations}
                 crmCustomers={db.crmCustomers}
+                crmPayments={db.crmPayments}
                 currentUser={currentUser}
                 onViewOrder={handleViewOrder}
                 onUpdateOrder={handleUpdateOrder}
@@ -1585,6 +1663,7 @@ export default function App() {
                 users={db.users}
                 onViewOrder={handleViewOrder}
                 crmQuotations={db.crmQuotations}
+                crmPayments={db.crmPayments}
                 onDeleteCustomer={handleDeleteCustomer}
                 onSaveCustomer={handleSaveCustomerFromDirectory}
                 currentUser={currentUser}
@@ -1802,6 +1881,28 @@ export default function App() {
                 orders={db.orders}
                 customers={db.customers}
                 onOrderUpdate={handleUpdateOrder}
+                currentUser={currentUser}
+                hardwarePermissions={hardwarePermissions}
+                hardwareIsSuperAdmin={hardwareIsSuperAdmin}
+              />
+            </motion.div>
+          )}
+
+          {/* TAB: INDEPENDENT HARDWARE MANAGEMENT MODULE (Granted Hardware capabilities) */}
+          {currentTab === 'hardware' && (hardwareIsSuperAdmin || hasAnyHardwareViewCapability(hardwarePermissions)) && (
+            <motion.div
+              key="hardware"
+              initial={{ opacity: 0, y: 15 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.3, ease: 'easeOut' }}
+            >
+              <HardwareManagementModule
+                orders={db.orders}
+                customers={db.customers}
+                selectedOrderId={selectedOrderId || undefined}
+                currentUser={currentUser}
+                permissions={hardwarePermissions}
+                isSuperAdmin={hardwareIsSuperAdmin}
               />
             </motion.div>
           )}
@@ -1892,7 +1993,9 @@ export default function App() {
           )}
 
           {/* FALLBACK / ACCESS DENIED SCREEN */}
-          {!hasPermission(currentUser.role, currentTab) && currentTab !== 'order_details' && (
+          {!canAccessTab(currentUser.role, currentTab) &&
+            currentTab !== 'order_details' &&
+            !(currentTab === 'hardware' && !hardwarePermissionsLoaded) && (
             <motion.div
               key="access_denied"
               initial={{ opacity: 0, scale: 0.96 }}

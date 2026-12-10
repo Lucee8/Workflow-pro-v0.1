@@ -15,6 +15,32 @@ import {
 
 export type InvoicePaymentStatus = 'Paid' | 'Partial' | 'Due';
 
+export interface QuotationFinancialBreakdown {
+  subtotal: number;
+  transportationCharges: number;
+  discount: number;
+  gstPercent: number;
+  gstAmount: number;
+  grandTotal: number;
+  receivedAmount: number;
+  hasExplicitDiscount: boolean;
+}
+
+export interface OrderFinancialSummary {
+  totalAmount: number;
+  advancePaid: number;
+  balanceDue: number;
+  overpaidAmount: number;
+  paymentStatus: 'Paid' | 'Partial' | 'Unpaid';
+  source: 'invoiced_quotation' | 'payment_record' | 'order_record';
+  linkedQuotation?: CRMQuotation;
+  invoicedQuotation?: CRMQuotation;
+  isInvoicedQuotation: boolean;
+  breakdown?: QuotationFinancialBreakdown;
+  siblingOrders: Order[];
+  orderPayments: Payment[];
+}
+
 export interface LinkedPaymentEntry {
   id: string;
   source: 'crm' | 'order';
@@ -334,7 +360,7 @@ export function buildOrderQuotationAccessSummary(
       0
   );
 
-  const quotationAmount = Math.max(0, Number(quotation.totalAmount) || 0);
+  const quotationAmount = getQuotationBreakdown(quotation).grandTotal;
   const receivedAmount = Math.max(quoteReceived, crmPaidSum, orderPaidSum);
   const balanceAmount = Math.max(0, quotationAmount - receivedAmount);
 
@@ -397,3 +423,377 @@ export function buildOrderQuotationAccessSummary(
     linkedPayments,
   };
 }
+
+export function isInvoicedQuotation(
+  quote: CRMQuotation | null | undefined,
+  crmPayments: CRMPayment[] = []
+): boolean {
+  if (!quote || isSoftDeletedQuotation(quote)) return false;
+  const upperStatus = String(quote.status || '').trim().toUpperCase();
+  if (upperStatus === 'INVOICED') return true;
+  const rec = Math.max(
+    0,
+    Number(quote.received_amount) || Number((quote as unknown as Record<string, unknown>).receivedAmount) || 0
+  );
+  if (rec > 0) return true;
+  const qId = (quote.id || '').trim();
+  if (
+    qId &&
+    (crmPayments || []).some(
+      (cp) => cp && (cp.id === `pay_${qId}` || cp.order_id === qId) && (Number(cp.advance_paid) || 0) > 0
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function getQuotationBreakdown(quote: CRMQuotation): QuotationFinancialBreakdown {
+  const items = Array.isArray(quote.items) ? quote.items : [];
+  const itemsSubtotal = items.reduce(
+    (sum, item) =>
+      sum + Math.max(0, Number(item.unitPrice) || 0) * Math.max(1, Number(item.quantity) || 1),
+    0
+  );
+  const subtotal =
+    quote.subtotal !== undefined && quote.subtotal !== null
+      ? Math.max(0, Number(quote.subtotal) || 0)
+      : itemsSubtotal;
+  const transportationCharges = Math.max(0, Number(quote.transportation_charges) || 0);
+  const itemsDiscountSum = items.reduce((sum, item) => sum + Math.max(0, Number(item.discount) || 0), 0);
+  const discount =
+    quote.discount !== undefined && quote.discount !== null
+      ? Math.max(0, Number(quote.discount) || 0)
+      : itemsDiscountSum;
+  const gstPercent = Math.max(0, Number(quote.gst) || 0);
+  const taxableSubtotal = Math.max(0, subtotal + transportationCharges - discount);
+  const gstAmount =
+    quote.gstAmount !== undefined && quote.gstAmount !== null
+      ? Math.max(0, Number(quote.gstAmount) || 0)
+      : Math.round(taxableSubtotal * (gstPercent / 100));
+  const grandTotal =
+    quote.totalAmount !== undefined && quote.totalAmount !== null
+      ? Math.max(0, Number(quote.totalAmount) || 0)
+      : Math.max(0, taxableSubtotal + gstAmount);
+  const receivedAmount = Math.max(
+    0,
+    Number(quote.received_amount) || Number((quote as unknown as Record<string, unknown>).receivedAmount) || 0
+  );
+
+  return {
+    subtotal,
+    transportationCharges,
+    discount,
+    gstPercent,
+    gstAmount,
+    grandTotal,
+    receivedAmount,
+    hasExplicitDiscount: discount > 0,
+  };
+}
+
+/**
+ * Allocates a quotation's authoritative Grand Total (`totalAmount`, including discount/GST/transport)
+ * across its line items so the sum of item totals always equals `grandTotal` exactly.
+ */
+export function allocateQuotationGrandTotalAcrossItems(quotation: CRMQuotation): number[] {
+  const items = Array.isArray(quotation.items) ? quotation.items : [];
+  if (items.length === 0) return [];
+  const { grandTotal } = getQuotationBreakdown(quotation);
+  if (items.length === 1) return [grandTotal];
+
+  const weights = items.map((item) => {
+    const lineRaw =
+      Number(item.totalAmount) ||
+      Math.max(1, Number(item.quantity) || 1) * Math.max(0, Number(item.unitPrice) || 0);
+    return Math.max(0, lineRaw);
+  });
+  const totalWeight = weights.reduce((s, w) => s + w, 0);
+
+  if (totalWeight <= 0) {
+    const base = Math.floor(grandTotal / items.length);
+    const rem = grandTotal - base * items.length;
+    return items.map((_, idx) => base + (idx === 0 ? rem : 0));
+  }
+
+  const allocated = weights.map((w) => Math.round(grandTotal * (w / totalWeight)));
+  const diff = grandTotal - allocated.reduce((s, v) => s + v, 0);
+  if (diff !== 0) {
+    const adjustIdx = allocated.length - 1;
+    allocated[adjustIdx] = Math.max(0, allocated[adjustIdx] + diff);
+  }
+  return allocated;
+}
+
+/**
+ * Allocates a quotation's authoritative Grand Total across its linked Order rows so the sum across
+ * linked sibling orders strictly equals the quotation's saved Grand Total (never falling back to pre-discount line totals).
+ */
+export function allocateQuotationGrandTotalAcrossOrders(
+  quotation: CRMQuotation,
+  linkedOrders: Order[]
+): Map<string, number> {
+  const result = new Map<string, number>();
+  if (!Array.isArray(linkedOrders) || linkedOrders.length === 0) return result;
+
+  const { grandTotal } = getQuotationBreakdown(quotation);
+  if (linkedOrders.length === 1) {
+    result.set(linkedOrders[0].id, grandTotal);
+    return result;
+  }
+
+  const items = Array.isArray(quotation.items) ? quotation.items : [];
+  const itemAllocations = allocateQuotationGrandTotalAcrossItems(quotation);
+  const matchedOrderIndices = new Map<number, number>();
+  const usedItems = new Set<number>();
+
+  linkedOrders.forEach((ord, ordIdx) => {
+    const ordItemId = (ord.quotation_item_id || '').trim();
+    let itemIdx = -1;
+    if (ordItemId) {
+      itemIdx = items.findIndex((it, i) => !usedItems.has(i) && it.id === ordItemId);
+    }
+    if (itemIdx < 0) {
+      itemIdx = items.findIndex((it, i) => {
+        if (usedItems.has(i)) return false;
+        if (it.id && ord.id.endsWith(`-${it.id}`)) return true;
+        if (ord.id.endsWith(`-${i + 1}`)) return true;
+        return Boolean(ord.sub_category && it.furnitureItem && ord.sub_category === it.furnitureItem);
+      });
+    }
+    if (itemIdx >= 0) {
+      usedItems.add(itemIdx);
+      matchedOrderIndices.set(ordIdx, itemAllocations[itemIdx]);
+    }
+  });
+
+  if (matchedOrderIndices.size === linkedOrders.length) {
+    linkedOrders.forEach((ord, idx) => {
+      result.set(ord.id, matchedOrderIndices.get(idx) ?? 0);
+    });
+    return result;
+  }
+
+  // Fallback proportional split using stored order weights or equal split
+  const weights = linkedOrders.map((ord, idx) => {
+    if (matchedOrderIndices.has(idx)) return matchedOrderIndices.get(idx) || 0;
+    return Math.max(0, Number(ord.total_amount) || 0);
+  });
+  const totalWeight = weights.reduce((s, w) => s + w, 0);
+
+  if (totalWeight <= 0) {
+    const base = Math.floor(grandTotal / linkedOrders.length);
+    let rem = grandTotal - base * linkedOrders.length;
+    linkedOrders.forEach((ord, idx) => {
+      const add = rem > 0 ? 1 : 0;
+      if (rem > 0) rem--;
+      result.set(ord.id, base + (idx === 0 && rem > 0 ? rem : 0) + add);
+    });
+    // Ensure exact sum
+    const allocatedSum = Array.from(result.values()).reduce((s, v) => s + v, 0);
+    if (allocatedSum !== grandTotal && linkedOrders[0]) {
+      result.set(linkedOrders[0].id, Math.max(0, (result.get(linkedOrders[0].id) || 0) + (grandTotal - allocatedSum)));
+    }
+    return result;
+  }
+
+  const allocated = weights.map((w) => Math.round(grandTotal * (w / totalWeight)));
+  const diff = grandTotal - allocated.reduce((s, v) => s + v, 0);
+  if (diff !== 0 && allocated.length > 0) {
+    allocated[allocated.length - 1] = Math.max(0, allocated[allocated.length - 1] + diff);
+  }
+  linkedOrders.forEach((ord, idx) => {
+    result.set(ord.id, allocated[idx] ?? 0);
+  });
+  return result;
+}
+
+function getDeduplicatedPaymentsForOrder(orderId: string, payments: Payment[] = []): Payment[] {
+  const seen = new Set<string>();
+  const matched: Payment[] = [];
+  for (const p of payments || []) {
+    if (!p || p.order_id !== orderId) continue;
+    const key = p.id || `${p.order_id}_${p.payment_date}_${p.advance_paid}_${p.created_at || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    matched.push(p);
+  }
+  return matched.sort((a, b) => {
+    const ta = new Date(a.created_at || a.payment_date || 0).getTime() || 0;
+    const tb = new Date(b.created_at || b.payment_date || 0).getTime() || 0;
+    return ta - tb;
+  });
+}
+
+/**
+ * Single Source of Truth resolver for any Order's financial figures.
+ * When a linked Invoiced Quotation exists, its saved financial values (Grand Total, Subtotal, Discount, GST, etc.)
+ * strictly govern Total Amount and Balance Due (= Grand Total - Actual Payments Received).
+ * When no Invoiced Quotation exists, preserves existing order/payment fallback behavior.
+ */
+export function resolveOrderFinancialSummary(params: {
+  order: Order;
+  allOrders?: Order[];
+  crmQuotations?: CRMQuotation[];
+  payments?: Payment[];
+  crmPayments?: CRMPayment[];
+}): OrderFinancialSummary {
+  const {
+    order,
+    allOrders = [],
+    crmQuotations = [],
+    payments = [],
+    crmPayments = [],
+  } = params;
+
+  const orderPool = allOrders.length > 0 ? allOrders : [order];
+  const linkedQuotations = findLinkedQuotationsForOrder(order, crmQuotations, orderPool);
+  const invoicedQuotation = linkedQuotations.find((q) => isInvoicedQuotation(q, crmPayments));
+  const linkedQuotation = invoicedQuotation || linkedQuotations[0];
+  const orderPayments = getDeduplicatedPaymentsForOrder(order.id, payments);
+  const orderPaidSum = orderPayments.reduce(
+    (sum, p) => sum + Math.max(0, Number(p.advance_paid) || Number((p as unknown as Record<string, unknown>).amount) || 0),
+    0
+  );
+
+  if (invoicedQuotation) {
+    const breakdown = getQuotationBreakdown(invoicedQuotation);
+    const linkedOrders = getLinkedOrdersForQuotation(invoicedQuotation, orderPool);
+    const siblingOrders = linkedOrders.some((o) => o.id === order.id)
+      ? linkedOrders
+      : [order, ...linkedOrders];
+
+    const allocatedTotalMap = allocateQuotationGrandTotalAcrossOrders(invoicedQuotation, siblingOrders);
+    const totalAmount = allocatedTotalMap.get(order.id) ?? breakdown.grandTotal;
+
+    const qId = (invoicedQuotation.id || '').trim();
+    const siblingOrderIdSet = new Set(siblingOrders.map((o) => o.id));
+    const seenCrmKeys = new Set<string>();
+    let crmPaidSum = 0;
+    for (const cp of crmPayments || []) {
+      if (!cp) continue;
+      const cpKey = cp.id || `${cp.order_id}_${cp.payment_date}_${cp.advance_paid}`;
+      if (seenCrmKeys.has(cpKey)) continue;
+      const cpOrderId = (cp.order_id || '').trim();
+      if (cp.id === `pay_${qId}` || cpOrderId === qId || (cpOrderId !== '' && siblingOrderIdSet.has(cpOrderId))) {
+        seenCrmKeys.add(cpKey);
+        crmPaidSum += Math.max(0, Number(cp.advance_paid) || 0);
+      }
+    }
+
+    const quoteLevelReceived = Math.max(breakdown.receivedAmount, crmPaidSum);
+    let allocatedQuoteReceived = quoteLevelReceived;
+    if (siblingOrders.length > 1 && breakdown.grandTotal > 0) {
+      allocatedQuoteReceived = Math.round(quoteLevelReceived * (totalAmount / breakdown.grandTotal));
+    } else if (siblingOrders.length > 1) {
+      allocatedQuoteReceived = Math.round(quoteLevelReceived / siblingOrders.length);
+    }
+
+    const quoteDirectOrderPayments =
+      siblingOrders.length === 1 && qId
+        ? (payments || []).filter(
+            (p) => p && p.order_id === qId && !orderPayments.some((op) => op.id === p.id)
+          )
+        : [];
+    const quoteDirectOrderPaidSum = quoteDirectOrderPayments.reduce(
+      (sum, p) =>
+        sum +
+        Math.max(
+          0,
+          Number(p.advance_paid) || Number((p as unknown as Record<string, unknown>).amount) || 0
+        ),
+      0
+    );
+
+    const effectiveRecordedOrderPaid = orderPaidSum + quoteDirectOrderPaidSum;
+    const combinedOrderPayments =
+      quoteDirectOrderPayments.length > 0
+        ? [...orderPayments, ...quoteDirectOrderPayments].sort((a, b) => {
+            const ta = new Date(a.created_at || a.payment_date || 0).getTime() || 0;
+            const tb = new Date(b.created_at || b.payment_date || 0).getTime() || 0;
+            return ta - tb;
+          })
+        : orderPayments;
+
+    // Actual recorded order payment transactions always take precedence when present and positive
+    const advancePaid =
+      effectiveRecordedOrderPaid > 0
+        ? effectiveRecordedOrderPaid
+        : Math.max(effectiveRecordedOrderPaid, allocatedQuoteReceived, Math.max(0, Number(order.advance_paid) || 0));
+
+    const balanceDue = Math.max(0, totalAmount - advancePaid);
+    const overpaidAmount = Math.max(0, advancePaid - totalAmount);
+    const paymentStatus: 'Paid' | 'Partial' | 'Unpaid' =
+      totalAmount > 0 && balanceDue <= 0 ? 'Paid' : advancePaid > 0 ? 'Partial' : 'Unpaid';
+
+    return {
+      totalAmount,
+      advancePaid,
+      balanceDue,
+      overpaidAmount,
+      paymentStatus,
+      source: 'invoiced_quotation',
+      linkedQuotation,
+      invoicedQuotation,
+      isInvoicedQuotation: true,
+      breakdown,
+      siblingOrders,
+      orderPayments: combinedOrderPayments,
+    };
+  }
+
+  // Fallback when no Invoiced Quotation exists
+  if (orderPayments.length > 0) {
+    const primaryPayment = orderPayments[orderPayments.length - 1];
+    const totalAmount = Math.max(
+      0,
+      Number(primaryPayment.total_amount) || Number(order.total_amount) || 0
+    );
+    const advancePaid = orderPaidSum;
+    const balanceDue =
+      orderPayments.length === 1 && primaryPayment.balance_due !== undefined
+        ? Math.max(0, totalAmount - advancePaid)
+        : Math.max(0, totalAmount - advancePaid);
+    const overpaidAmount = Math.max(0, advancePaid - totalAmount);
+    const paymentStatus: 'Paid' | 'Partial' | 'Unpaid' =
+      totalAmount > 0 && balanceDue <= 0 ? 'Paid' : advancePaid > 0 ? 'Partial' : 'Unpaid';
+
+    return {
+      totalAmount,
+      advancePaid,
+      balanceDue,
+      overpaidAmount,
+      paymentStatus,
+      source: 'payment_record',
+      linkedQuotation,
+      invoicedQuotation: undefined,
+      isInvoicedQuotation: false,
+      breakdown: linkedQuotation ? getQuotationBreakdown(linkedQuotation) : undefined,
+      siblingOrders: [order],
+      orderPayments,
+    };
+  }
+
+  const totalAmount = Math.max(0, Number(order.total_amount) || 0);
+  const advancePaid = Math.max(0, Number(order.advance_paid) || 0);
+  const balanceDue = Math.max(0, totalAmount - advancePaid);
+  const overpaidAmount = Math.max(0, advancePaid - totalAmount);
+  const paymentStatus: 'Paid' | 'Partial' | 'Unpaid' =
+    totalAmount > 0 && balanceDue <= 0 ? 'Paid' : advancePaid > 0 ? 'Partial' : 'Unpaid';
+
+  return {
+    totalAmount,
+    advancePaid,
+    balanceDue,
+    overpaidAmount,
+    paymentStatus,
+    source: 'order_record',
+    linkedQuotation,
+    invoicedQuotation: undefined,
+    isInvoicedQuotation: false,
+    breakdown: linkedQuotation ? getQuotationBreakdown(linkedQuotation) : undefined,
+    siblingOrders: [order],
+    orderPayments: [],
+  };
+}
+

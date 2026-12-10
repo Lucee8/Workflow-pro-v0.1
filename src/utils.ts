@@ -514,7 +514,19 @@ export function reconcileQuotationsAndCustomers(state: any): any {
           const nnnn = String(nextSerial).padStart(4, '0');
           const artNo = `${dd}/${mm}/XX/${nnnn}`;
 
-          const itemTotal = Number(item.total) || Math.round(grandTotal / (q.items.length || 1));
+          const itemQty = Math.max(1, Number(item.quantity) || 1);
+          const itemWeights = q.items.map((it: any) =>
+            Math.max(0, Number(it?.totalAmount) || (Math.max(1, Number(it?.quantity) || 1) * Math.max(0, Number(it?.unitPrice) || 0)))
+          );
+          const totalWeight = itemWeights.reduce((s: number, w: number) => s + w, 0);
+          let itemTotal = grandTotal;
+          if (q.items.length > 1) {
+            if (totalWeight > 0) {
+              itemTotal = Math.round(grandTotal * (itemWeights[idx] / totalWeight));
+            } else {
+              itemTotal = Math.round(grandTotal / (q.items.length || 1));
+            }
+          }
           const itemAdvance = grandTotal > 0 ? Math.round((itemTotal / grandTotal) * receivedAmt) : 0;
 
           const newOrder: any = {
@@ -533,7 +545,7 @@ export function reconcileQuotationsAndCustomers(state: any): any {
             design_type: 'Custom',
             material: item.material || 'Solid Teak Wood(Sagwan)',
             color_shade: 'Natural Teak / Walnut',
-            no_of_units: Math.max(1, Number(item.quantity) || 1),
+            no_of_units: itemQty,
             carpenter_id: '',
             polish_person_id: '',
             current_status: 'Pending',
@@ -556,17 +568,19 @@ export function reconcileQuotationsAndCustomers(state: any): any {
           updatedOrders = [newOrder, ...updatedOrders];
 
           if (itemAdvance > 0) {
-            const paymentId = `PAY_${orderId}_ADV`;
+            const paymentId = `pay_${orderId}`;
             if (!updatedPayments.some((p: any) => p.id === paymentId || p.order_id === orderId)) {
               updatedPayments = [
                 {
                   id: paymentId,
                   order_id: orderId,
-                  amount: itemAdvance,
-                  date: q.created_at ? q.created_at.split('T')[0] : now.toISOString().split('T')[0],
-                  payment_mode: 'Cash',
+                  total_amount: itemTotal,
+                  advance_paid: itemAdvance,
+                  balance_due: Math.max(0, itemTotal - itemAdvance),
+                  payment_date: q.created_at ? q.created_at.split('T')[0] : now.toISOString().split('T')[0],
+                  payment_mode: 'upi',
                   notes: `Advance payment for quotation invoice ${q.id}`,
-                  receipt_no: `REC-${orderId}`,
+                  created_by: q.created_by || 'admin',
                   created_at: q.created_at || now.toISOString(),
                 },
                 ...updatedPayments
